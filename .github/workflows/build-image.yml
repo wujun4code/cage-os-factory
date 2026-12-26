@@ -116,6 +116,7 @@ jobs:
         run: |
           chmod +x image/scripts/build-ubuntu-image.sh image/scripts/customize-root.sh image/scripts/apply-seed.sh image/scripts/cage-mount-host.sh
           sudo -E env "PATH=$PATH" ./image/scripts/build-ubuntu-image.sh
+          sudo chown -R "$(id -u):$(id -g)" dist-image
 
       - name: Publish base image to GitHub Releases
         if: steps.cache_check.outputs.hit != 'true'
@@ -140,7 +141,7 @@ jobs:
             "> This image contains **zero** user credentials, proxy configs, or SSH keys." \
             "> Generate your local \`cage-seed.iso\` (CIDATA) and one-click launcher directly in your browser at:" \
             "> https://wujun4code.github.io/cage-os-factory/" \
-            > dist-image/release-notes.md
+            > /tmp/release-notes.md
 
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             gh release delete "${RELEASE_TAG}" --yes --cleanup-tag
@@ -151,4 +152,4 @@ jobs:
             "dist-image/SHA256SUMS.txt" \
             "dist-image/release-manifest.json" \
             --title "Cage Base Image: ${OS_NAME} (${ARCH} / ${FORMAT})" \
-            --notes-file dist-image/release-notes.md
+            --notes-file /tmp/release-notes.md
