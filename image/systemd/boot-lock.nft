@@ -1,0 +1,26 @@
+table inet cage_egress
+delete table inet cage_egress
+table inet cage_egress {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    iifname "lo" accept
+    ct state established,related accept
+    ip protocol icmp icmp type { destination-unreachable, time-exceeded } accept
+    udp sport 67 udp dport 68 accept
+    tcp dport 22 ct state new,established accept
+  }
+
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+
+  chain output {
+    type filter hook output priority 0; policy drop;
+    oifname "lo" accept
+    udp sport 68 udp dport 67 accept
+    tcp sport 22 ct state established,related accept
+    meta nfproto ipv6 drop
+    udp dport 443 drop
+    ip protocol icmp drop
+  }
+}

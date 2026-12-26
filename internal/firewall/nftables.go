@@ -1,0 +1,213 @@
+package firewall
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os/exec"
+	"strings"
+)
+
+type State string
+
+const (
+	StateClosed   State = "closed"
+	StateLocal    State = "local"
+	StateUpstream State = "upstream"
+)
+
+// Options configures nftables rule generation.
+type Options struct {
+	State          State
+	AllowSSH       bool
+	SSHPort        int
+	ProxyUser      string
+	RedirPort      int
+	GatewayIP      string
+	MgmtBlockIP    string
+	MgmtBlockPort  int
+	AllowDNSServer string
+}
+
+// Executor runs nft commands; mocked in unit tests.
+type Executor interface {
+	ApplyRuleset(ctx context.Context, ruleset string) error
+	ListTable(ctx context.Context, table string) (string, error)
+}
+
+type SystemExecutor struct{}
+
+func (SystemExecutor) ApplyRuleset(ctx context.Context, ruleset string) error {
+	cmd := exec.CommandContext(ctx, "nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(ruleset)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("nft apply failed: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+func (SystemExecutor) ListTable(ctx context.Context, table string) (string, error) {
+	cmd := exec.CommandContext(ctx, "nft", "list", "table", "inet", table)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("nft list table inet %s: %w: %s", table, err, strings.TrimSpace(string(out)))
+	}
+	return string(out), nil
+}
+
+const TableName = "cage_egress"
+
+// BuildRuleset renders an atomic nftables ruleset for the given Cage firewall state.
+// Fail-Closed principle: default output/forward policy is ALWAYS drop in closed & local modes,
+// IPv6/ICMP/QUIC/RFC1918 lateral probing are strictly dropped in all states.
+func BuildRuleset(opts Options) string {
+	if opts.SSHPort <= 0 {
+		opts.SSHPort = 22
+	}
+	if opts.RedirPort <= 0 {
+		opts.RedirPort = 7892
+	}
+	if opts.ProxyUser == "" {
+		opts.ProxyUser = "cage-proxy"
+	}
+	if opts.MgmtBlockIP == "" {
+		opts.MgmtBlockIP = "192.168.10.1"
+	}
+	if opts.MgmtBlockPort <= 0 {
+		opts.MgmtBlockPort = 7777
+	}
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("table inet %s\n", TableName))
+	b.WriteString(fmt.Sprintf("delete table inet %s\n", TableName))
+	b.WriteString(fmt.Sprintf("table inet %s {\n", TableName))
+
+	// Input chain: loopback, established/related, inbound SSH only.
+	b.WriteString("  chain input {\n")
+	b.WriteString("    type filter hook input priority 0; policy drop;\n")
+	b.WriteString("    iifname \"lo\" accept\n")
+	b.WriteString("    ct state established,related accept\n")
+	b.WriteString("    ip protocol icmp icmp type { destination-unreachable, time-exceeded } accept\n")
+	b.WriteString("    udp sport 67 udp dport 68 accept\n")
+	if opts.AllowSSH {
+		b.WriteString(fmt.Sprintf("    tcp dport %d ct state new,established accept\n", opts.SSHPort))
+	}
+	b.WriteString("  }\n\n")
+
+	// Forward chain: always drop (VM never routes).
+	b.WriteString("  chain forward {\n")
+	b.WriteString("    type filter hook forward priority 0; policy drop;\n")
+	b.WriteString("  }\n\n")
+
+	switch opts.State {
+	case StateClosed:
+		b.WriteString("  chain output {\n")
+		b.WriteString("    type filter hook output priority 0; policy drop;\n")
+		b.WriteString("    oifname \"lo\" accept\n")
+		// Allow DHCP so the VM can obtain a LAN lease while still hard-locked.
+		b.WriteString("    udp sport 68 udp dport 67 accept\n")
+		// Allow one-way host SSH replies (established/related only) so operator is never locked out.
+		if opts.AllowSSH {
+			b.WriteString(fmt.Sprintf("    tcp sport %d ct state established,related accept\n", opts.SSHPort))
+		}
+		// Explicitly drop IPv6, QUIC, ICMP, and everything else (policy drop).
+		b.WriteString("    meta nfproto ipv6 drop\n")
+		b.WriteString("    udp dport 443 drop\n")
+		b.WriteString("    ip protocol icmp drop\n")
+		b.WriteString("  }\n")
+
+	case StateLocal:
+		// Local Fallback Cage Mode:
+		// - Only the dedicated proxy user (cage-proxy) may initiate external TCP/UDP proxy connections.
+		// - All other outbound TCP is transparently redirected to Mihomo redir-port on loopback,
+		//   while direct external TCP/UDP/QUIC/IPv6/ICMP/RFC1918 are hard-dropped.
+		b.WriteString("  chain output {\n")
+		b.WriteString("    type filter hook output priority 0; policy drop;\n")
+		b.WriteString("    oifname \"lo\" accept\n")
+		b.WriteString("    udp sport 68 udp dport 67 accept\n")
+		if opts.AllowSSH {
+			b.WriteString(fmt.Sprintf("    tcp sport %d ct state established,related accept\n", opts.SSHPort))
+		}
+		// Hard drop IPv6 & ICMP & QUIC & router mgmt plane & RFC1918 lateral probes.
+		b.WriteString("    meta nfproto ipv6 drop\n")
+		b.WriteString("    ip protocol icmp drop\n")
+		b.WriteString("    udp dport 443 drop\n")
+		b.WriteString(fmt.Sprintf("    ip daddr %s tcp dport %d drop\n", opts.MgmtBlockIP, opts.MgmtBlockPort))
+		b.WriteString("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n")
+		// Permit ONLY the local Mihomo process (running as cage-proxy) to reach remote proxy servers.
+		b.WriteString(fmt.Sprintf("    meta skuid \"%s\" accept\n", opts.ProxyUser))
+		// Allow root/agent TCP connections that are redirected into loopback Mihomo redir-port.
+		b.WriteString("    ct state established,related accept\n")
+		b.WriteString("  }\n\n")
+
+		// NAT output redirect for non-proxy-user public TCP traffic -> local Mihomo redir-port
+		b.WriteString("  chain nat_output {\n")
+		b.WriteString("    type nat hook output priority -100; policy accept;\n")
+		b.WriteString("    oifname \"lo\" return\n")
+		b.WriteString(fmt.Sprintf("    meta skuid \"%s\" return\n", opts.ProxyUser))
+		b.WriteString("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return\n")
+		b.WriteString(fmt.Sprintf("    meta l4proto tcp redirect to :%d\n", opts.RedirPort))
+		b.WriteString("  }\n")
+
+	case StateUpstream:
+		// Upstream ClashForge 1:1 Managed Mode:
+		// Local Mihomo & local DoH are stopped; ClashForge gateway performs transparent proxy + DNS.
+		// VM still enforces host-level isolation against IPv6, QUIC, ICMP, router mgmt 7777, and RFC1918 lateral probes.
+		b.WriteString("  chain output {\n")
+		b.WriteString("    type filter hook output priority 0; policy drop;\n")
+		b.WriteString("    oifname \"lo\" accept\n")
+		b.WriteString("    ct state established,related accept\n")
+		b.WriteString("    udp sport 68 udp dport 67 accept\n")
+		if opts.AllowSSH {
+			b.WriteString(fmt.Sprintf("    tcp sport %d ct state established,related accept\n", opts.SSHPort))
+		}
+		// Block IPv6, QUIC, ICMP, and router management plane unconditionally.
+		b.WriteString("    meta nfproto ipv6 drop\n")
+		b.WriteString("    udp dport 443 drop\n")
+		b.WriteString("    ip protocol icmp drop\n")
+		b.WriteString(fmt.Sprintf("    ip daddr %s tcp dport %d drop\n", opts.MgmtBlockIP, opts.MgmtBlockPort))
+		// Allow DNS strictly to the detected upstream gateway / configured DHCP DNS server on port 53.
+		if opts.GatewayIP != "" {
+			b.WriteString(fmt.Sprintf("    ip daddr %s udp dport 53 accept\n", opts.GatewayIP))
+			b.WriteString(fmt.Sprintf("    ip daddr %s tcp dport 53 accept\n", opts.GatewayIP))
+		} else if opts.AllowDNSServer != "" {
+			b.WriteString(fmt.Sprintf("    ip daddr %s udp dport 53 accept\n", opts.AllowDNSServer))
+			b.WriteString(fmt.Sprintf("    ip daddr %s tcp dport 53 accept\n", opts.AllowDNSServer))
+		}
+		// Block all other RFC1918 / link-local lateral access (prevents LAN scanning & host probing).
+		b.WriteString("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n")
+		// Allow public TCP traffic to traverse the verified ClashForge default gateway.
+		b.WriteString("    meta l4proto tcp accept\n")
+		b.WriteString("  }\n")
+	}
+
+	b.WriteString("}\n")
+	return b.String()
+}
+
+// Manager wraps Executor to apply and inspect Cage nftables rules.
+type Manager struct {
+	Exec Executor
+}
+
+func NewManager(exec Executor) *Manager {
+	if exec == nil {
+		exec = SystemExecutor{}
+	}
+	return &Manager{Exec: exec}
+}
+
+func (m *Manager) Apply(ctx context.Context, opts Options) error {
+	rules := BuildRuleset(opts)
+	return m.Exec.ApplyRuleset(ctx, rules)
+}
+
+func (m *Manager) VerifyActive(ctx context.Context) (bool, error) {
+	out, err := m.Exec.ListTable(ctx, TableName)
+	if err != nil {
+		return false, err
+	}
+	return strings.Contains(out, "policy drop"), nil
+}

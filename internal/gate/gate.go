@@ -1,0 +1,717 @@
+package gate
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/wujun4code/cage-os-factory/internal/config"
+	"github.com/wujun4code/cage-os-factory/internal/doh"
+	"github.com/wujun4code/cage-os-factory/internal/firewall"
+	"github.com/wujun4code/cage-os-factory/internal/identity"
+	"github.com/wujun4code/cage-os-factory/internal/mihomo"
+	"github.com/wujun4code/cage-os-factory/internal/probe"
+)
+
+type GateState string
+
+const (
+	GateClosed   GateState = "closed"
+	GateChecking GateState = "checking"
+	GateOpen     GateState = "open"
+)
+
+type ActiveBackend string
+
+const (
+	BackendNone     ActiveBackend = "none"
+	BackendUpstream ActiveBackend = "upstream"
+	BackendLocal    ActiveBackend = "local"
+)
+
+type CheckItem struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Passed  bool   `json:"passed"`
+	Details string `json:"details"`
+}
+
+type CheckReport struct {
+	Timestamp     time.Time          `json:"timestamp"`
+	Mode          config.NetworkMode `json:"mode"`
+	ActiveBackend ActiveBackend      `json:"active_backend"`
+	GateState     GateState          `json:"gate_state"`
+	PassedCount   int                `json:"passed_count"`
+	TotalCount    int                `json:"total_count"`
+	AllPassed     bool               `json:"all_passed"`
+	Checks        []CheckItem        `json:"checks"`
+}
+
+type Status struct {
+	UpdatedAt     time.Time          `json:"updated_at"`
+	ConfiguredMode config.NetworkMode `json:"configured_mode"`
+	ActiveBackend ActiveBackend      `json:"active_backend"`
+	GateState     GateState          `json:"gate_state"`
+	LeaseExpiresAt *time.Time        `json:"lease_expires_at,omitempty"`
+	ExitGeo       *identity.GeoInfo  `json:"exit_geo,omitempty"`
+	Identity      *identity.Profile  `json:"identity,omitempty"`
+	LastError     string             `json:"last_error,omitempty"`
+	LastReport    *CheckReport       `json:"last_report,omitempty"`
+	MihomoRunning bool               `json:"mihomo_running"`
+	DoHRunning    bool               `json:"doh_running"`
+}
+
+// DoHController abstracts the local DoH proxy lifecycle for testing.
+type DoHController interface {
+	Start(ctx context.Context) error
+	Stop() error
+	Running() bool
+}
+
+// ResolvConfManager updates /etc/resolv.conf when switching between local DoH and upstream DHCP DNS.
+type ResolvConfManager interface {
+	SetLocalDoH() error
+	RestoreUpstream(gatewayIP string) error
+}
+
+type SystemResolvConf struct {
+	Path string
+}
+
+func (s SystemResolvConf) filePath() string {
+	if s.Path == "" {
+		return "/etc/resolv.conf"
+	}
+	return s.Path
+}
+
+func (s SystemResolvConf) SetLocalDoH() error {
+	content := "# Managed by cage-netd (local tunneled DoH mode)\nnameserver 127.0.0.1\noptions edns0 trust-ad\n"
+	return os.WriteFile(s.filePath(), []byte(content), 0644)
+}
+
+func (s SystemResolvConf) RestoreUpstream(gatewayIP string) error {
+	if gatewayIP == "" {
+		return nil
+	}
+	content := fmt.Sprintf("# Managed by cage-netd (upstream ClashForge mode)\nnameserver %s\n", gatewayIP)
+	return os.WriteFile(s.filePath(), []byte(content), 0644)
+}
+
+type Dependencies struct {
+	Firewall    *firewall.Manager
+	Mihomo      mihomo.Controller
+	DoH         DoHController
+	ProbeEnv    probe.Environment
+	IdentityApp identity.Applier
+	ResolvConf  ResolvConfManager
+	Clock       func() time.Time
+}
+
+type Engine struct {
+	mu     sync.Mutex
+	cfg    config.Config
+	deps   Dependencies
+	status Status
+	lastGW string
+}
+
+func NewEngine(cfg config.Config, deps Dependencies) *Engine {
+	cfg.ApplyDefaults()
+	if deps.Firewall == nil {
+		deps.Firewall = firewall.NewManager(nil)
+	}
+	if deps.Mihomo == nil {
+		deps.Mihomo = mihomo.NewManager(cfg.MihomoBinary, cfg.MixedPort, cfg.ProxyUser)
+	}
+	if deps.DoH == nil {
+		proxyURL := fmt.Sprintf("http://127.0.0.1:%d", cfg.MixedPort)
+		srv, _ := doh.NewServer(cfg.DoHListenAddr, cfg.DoHEndpoints, proxyURL)
+		deps.DoH = srv
+	}
+	if deps.ProbeEnv == nil {
+		deps.ProbeEnv = probe.NewSystemEnv()
+	}
+	if deps.IdentityApp == nil {
+		deps.IdentityApp = identity.NewSystemApplier()
+	}
+	if deps.ResolvConf == nil {
+		deps.ResolvConf = SystemResolvConf{}
+	}
+	if deps.Clock == nil {
+		deps.Clock = time.Now
+	}
+	return &Engine{
+		cfg:  cfg,
+		deps: deps,
+		status: Status{
+			UpdatedAt:      deps.Clock(),
+			ConfiguredMode: cfg.Mode,
+			ActiveBackend:  BackendNone,
+			GateState:      GateClosed,
+		},
+	}
+}
+
+func (e *Engine) Config() config.Config {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.cfg
+}
+
+func (e *Engine) Status() Status {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.status
+	st.MihomoRunning = e.deps.Mihomo != nil && e.deps.Mihomo.Running()
+	st.DoHRunning = e.deps.DoH != nil && e.deps.DoH.Running()
+	return st
+}
+
+// CloseGate enforces Fail-Closed immediately and stops local proxy services if requested.
+func (e *Engine) CloseGate(ctx context.Context, reason string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closeGateLocked(ctx, reason)
+}
+
+func (e *Engine) closeGateLocked(ctx context.Context, reason string) error {
+	e.stopLocalStackLocked()
+	err := e.deps.Firewall.Apply(ctx, e.fwOpts(firewall.StateClosed, ""))
+	e.status.GateState = GateClosed
+	e.status.ActiveBackend = BackendNone
+	e.status.LeaseExpiresAt = nil
+	e.status.UpdatedAt = e.deps.Clock()
+	if reason != "" {
+		e.status.LastError = reason
+	}
+	e.persistStateLocked()
+	return err
+}
+
+func (e *Engine) stopLocalStackLocked() {
+	if e.deps.DoH != nil && e.deps.DoH.Running() {
+		_ = e.deps.DoH.Stop()
+	}
+	if e.deps.Mihomo != nil && e.deps.Mihomo.Running() {
+		_ = e.deps.Mihomo.Stop()
+	}
+}
+
+func (e *Engine) fwOpts(state firewall.State, gatewayIP string) firewall.Options {
+	mgmtHost, mgmtPort := splitHostPortDefault(e.cfg.MgmtProbeTarget, "192.168.10.1", 7777)
+	return firewall.Options{
+		State:         state,
+		AllowSSH:      e.cfg.AllowSSHInbound,
+		SSHPort:       e.cfg.SSHPort,
+		ProxyUser:     e.cfg.ProxyUser,
+		RedirPort:     e.cfg.RedirPort,
+		GatewayIP:     gatewayIP,
+		MgmtBlockIP:   mgmtHost,
+		MgmtBlockPort: mgmtPort,
+	}
+}
+
+// SetMode updates the configured network mode and immediately reconciles the gate.
+func (e *Engine) SetMode(ctx context.Context, mode config.NetworkMode) (Status, error) {
+	e.mu.Lock()
+	e.cfg.Mode = mode
+	if err := e.cfg.Validate(); err != nil {
+		e.mu.Unlock()
+		return Status{}, err
+	}
+	e.status.ConfiguredMode = mode
+	e.mu.Unlock()
+	return e.Reconcile(ctx)
+}
+
+// Reconcile transitions through closed -> checking -> open according to configured mode.
+// Fail-Closed: any probe, security check, or identity sync failure keeps the gate CLOSED.
+func (e *Engine) Reconcile(ctx context.Context) (Status, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.status.GateState = GateChecking
+	e.status.UpdatedAt = e.deps.Clock()
+	e.status.LastError = ""
+	e.persistStateLocked()
+
+	switch e.cfg.Mode {
+	case config.ModeUpstream:
+		if err := e.activateUpstreamLocked(ctx); err != nil {
+			_ = e.closeGateLocked(ctx, err.Error())
+			return e.status, err
+		}
+		return e.status, nil
+
+	case config.ModeLocal:
+		if err := e.activateLocalLocked(ctx); err != nil {
+			_ = e.closeGateLocked(ctx, err.Error())
+			return e.status, err
+		}
+		return e.status, nil
+
+	case config.ModeAuto:
+		// Auto mode: prefer ClashForge 1:1 upstream when pure behavioral probes pass (zero double-Mihomo).
+		if err := e.activateUpstreamLocked(ctx); err == nil {
+			return e.status, nil
+		} else {
+			upstreamErr := err
+			// Upstream unavailable or failed behavioral checks -> immediately lock and fail over to local Cage fallback!
+			_ = e.closeGateLocked(ctx, "upstream unavailable, switching to local fallback: "+upstreamErr.Error())
+			if localErr := e.activateLocalLocked(ctx); localErr != nil {
+				combined := fmt.Sprintf("auto failover failed (upstream: %v; local fallback: %v)", upstreamErr, localErr)
+				_ = e.closeGateLocked(ctx, combined)
+				return e.status, errors.New(combined)
+			}
+			return e.status, nil
+		}
+	default:
+		err := fmt.Errorf("unsupported mode %q", e.cfg.Mode)
+		_ = e.closeGateLocked(ctx, err.Error())
+		return e.status, err
+	}
+}
+
+func (e *Engine) activateUpstreamLocked(ctx context.Context) error {
+	// Ensure local Mihomo and local DoH are completely stopped (zero double-Mihomo!).
+	e.stopLocalStackLocked()
+
+	gw, err := e.deps.ProbeEnv.DefaultGateway()
+	if err != nil || gw == "" {
+		return fmt.Errorf("upstream gateway missing: %w", err)
+	}
+	e.lastGW = gw
+
+	// Apply upstream nftables policy so probe runs through gateway without leaking IPv6/QUIC/mgmt 7777.
+	if err := e.deps.Firewall.Apply(ctx, e.fwOpts(firewall.StateUpstream, gw)); err != nil {
+		return fmt.Errorf("apply upstream firewall: %w", err)
+	}
+	_ = e.deps.ResolvConf.RestoreUpstream(gw)
+
+	pr := probe.RunUpstreamBehaviorProbe(ctx, e.deps.ProbeEnv, e.cfg.MgmtProbeTarget, e.cfg.DisallowedExitCCs)
+	if !pr.UpstreamHealthy {
+		return fmt.Errorf("upstream behavioral probe failed: %s", strings.Join(pr.FailureReasons, "; "))
+	}
+
+	prof := identity.ComputeProfile(pr.ExitGeo, e.cfg.IdentityPolicy)
+	if err := e.deps.IdentityApp.Apply(ctx, prof); err != nil {
+		return fmt.Errorf("exit identity sync failed: %w", err)
+	}
+
+	exp := e.deps.Clock().Add(e.cfg.LeaseDuration())
+	e.status.ActiveBackend = BackendUpstream
+	e.status.GateState = GateOpen
+	e.status.LeaseExpiresAt = &exp
+	e.status.ExitGeo = &pr.ExitGeo
+	e.status.Identity = &prof
+	e.status.LastError = ""
+	e.status.UpdatedAt = e.deps.Clock()
+
+	report := e.buildCheckReportLocked(ctx, BackendUpstream, &pr, &pr.ExitGeo, &prof)
+	e.status.LastReport = &report
+	if !report.AllPassed {
+		return fmt.Errorf("upstream 11-point security check failed (%d/%d passed)", report.PassedCount, report.TotalCount)
+	}
+	e.persistStateLocked()
+	return nil
+}
+
+func (e *Engine) activateLocalLocked(ctx context.Context) error {
+	// Verify fallback proxy config permissions (root 0600) & content (no 127.0.0.1).
+	if err := config.CheckFallbackPermissions(e.cfg.FallbackPath); err != nil {
+		return fmt.Errorf("fallback permission check failed: %w", err)
+	}
+	rawFallback, err := os.ReadFile(e.cfg.FallbackPath)
+	if err != nil {
+		return fmt.Errorf("read fallback config: %w", err)
+	}
+	proxies, err := config.ValidateFallbackData(rawFallback)
+	if err != nil {
+		return fmt.Errorf("invalid fallback config: %w", err)
+	}
+
+	mihomoYAML, err := config.RenderMihomoConfig(e.cfg, proxies)
+	if err != nil {
+		return fmt.Errorf("render mihomo config: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(e.cfg.RuntimeMihomoPath), 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(e.cfg.RuntimeMihomoPath, mihomoYAML, 0600); err != nil {
+		return fmt.Errorf("write runtime mihomo config: %w", err)
+	}
+
+	// Lock firewall to local cage mode BEFORE starting Mihomo so zero direct leak is possible.
+	if err := e.deps.Firewall.Apply(ctx, e.fwOpts(firewall.StateLocal, "")); err != nil {
+		return fmt.Errorf("apply local cage firewall: %w", err)
+	}
+
+	if err := e.deps.Mihomo.Start(ctx, e.cfg.RuntimeMihomoPath); err != nil {
+		return fmt.Errorf("start local mihomo: %w", err)
+	}
+	if err := e.deps.Mihomo.WaitReady(ctx); err != nil {
+		return fmt.Errorf("local mihomo not ready: %w", err)
+	}
+
+	if err := e.deps.DoH.Start(ctx); err != nil {
+		return fmt.Errorf("start local tunneled DoH: %w", err)
+	}
+	_ = e.deps.ResolvConf.SetLocalDoH()
+
+	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", e.cfg.MixedPort)
+	geo, err := e.deps.ProbeEnv.ResolveExitGeo(ctx, proxyURL)
+	if err != nil {
+		return fmt.Errorf("local proxy exit verification failed: %w", err)
+	}
+	if !isExitAllowed(geo, e.cfg.DisallowedExitCCs) {
+		return fmt.Errorf("local proxy exit %s (%s) violates non-direct policy", geo.IP, geo.CountryCode)
+	}
+
+	prof := identity.ComputeProfile(geo, e.cfg.IdentityPolicy)
+	if err := e.deps.IdentityApp.Apply(ctx, prof); err != nil {
+		return fmt.Errorf("exit identity sync failed: %w", err)
+	}
+
+	exp := e.deps.Clock().Add(e.cfg.LeaseDuration())
+	e.status.ActiveBackend = BackendLocal
+	e.status.GateState = GateOpen
+	e.status.LeaseExpiresAt = &exp
+	e.status.ExitGeo = &geo
+	e.status.Identity = &prof
+	e.status.LastError = ""
+	e.status.UpdatedAt = e.deps.Clock()
+
+	report := e.buildCheckReportLocked(ctx, BackendLocal, nil, &geo, &prof)
+	e.status.LastReport = &report
+	if !report.AllPassed {
+		return fmt.Errorf("local 11-point security check failed (%d/%d passed)", report.PassedCount, report.TotalCount)
+	}
+	e.persistStateLocked()
+	return nil
+}
+
+// SyncIdentity re-queries the current active exit IP and syncs OS timezone & regional locale habits.
+func (e *Engine) SyncIdentity(ctx context.Context) (identity.Profile, identity.GeoInfo, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	proxyURL := ""
+	if e.status.ActiveBackend == BackendLocal {
+		proxyURL = fmt.Sprintf("http://127.0.0.1:%d", e.cfg.MixedPort)
+	}
+	geo, err := e.deps.ProbeEnv.ResolveExitGeo(ctx, proxyURL)
+	if err != nil {
+		return identity.Profile{}, identity.GeoInfo{}, err
+	}
+	prof := identity.ComputeProfile(geo, e.cfg.IdentityPolicy)
+	if err := e.deps.IdentityApp.Apply(ctx, prof); err != nil {
+		return identity.Profile{}, geo, err
+	}
+	e.status.ExitGeo = &geo
+	e.status.Identity = &prof
+	e.status.UpdatedAt = e.deps.Clock()
+	e.persistStateLocked()
+	return prof, geo, nil
+}
+
+// RunCheck executes the 11-point security self-check and returns a structured JSON-ready CheckReport.
+func (e *Engine) RunCheck(ctx context.Context) CheckReport {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	report := e.buildCheckReportLocked(ctx, e.status.ActiveBackend, nil, e.status.ExitGeo, e.status.Identity)
+	e.status.LastReport = &report
+	e.persistStateLocked()
+	return report
+}
+
+func (e *Engine) buildCheckReportLocked(ctx context.Context, backend ActiveBackend, pr *probe.Result, geo *identity.GeoInfo, prof *identity.Profile) CheckReport {
+	now := e.deps.Clock()
+	checks := make([]CheckItem, 0, 11)
+
+	// 1. Firewall fail-closed active
+	fwActive, fwErr := e.deps.Firewall.VerifyActive(ctx)
+	fwDetail := "nftables inet cage_egress table active with policy drop"
+	if !fwActive {
+		fwDetail = fmt.Sprintf("firewall verification failed: %v", fwErr)
+	}
+	checks = append(checks, CheckItem{
+		ID:      "firewall_fail_closed",
+		Name:    "Fail-Closed nftables Firewall",
+		Passed:  fwActive,
+		Details: fwDetail,
+	})
+
+	// 2. Fallback proxy config permissions & validation
+	fbPass := true
+	fbDetail := "fallback config verified (0600, valid non-loopback nodes)"
+	if err := config.CheckFallbackPermissions(e.cfg.FallbackPath); err != nil {
+		fbPass = false
+		fbDetail = err.Error()
+	} else if raw, err := os.ReadFile(e.cfg.FallbackPath); err != nil {
+		fbPass = false
+		fbDetail = err.Error()
+	} else if nodes, err := config.ValidateFallbackData(raw); err != nil {
+		fbPass = false
+		fbDetail = err.Error()
+	} else {
+		fbDetail = fmt.Sprintf("%d fallback node(s) verified, 0600 root-only", len(nodes))
+	}
+	checks = append(checks, CheckItem{
+		ID:      "fallback_config_permissions",
+		Name:    "Fallback Proxy Config Security",
+		Passed:  fbPass,
+		Details: fbDetail,
+	})
+
+	// 3. Egress mode valid & zero double-Mihomo
+	mihomoOn := e.deps.Mihomo != nil && e.deps.Mihomo.Running()
+	dohOn := e.deps.DoH != nil && e.deps.DoH.Running()
+	modePass := false
+	modeDetail := "gate closed (no active backend)"
+	switch backend {
+	case BackendUpstream:
+		modePass = !mihomoOn && !dohOn
+		if modePass {
+			modeDetail = "upstream ClashForge 1:1 mode (local Mihomo & DoH stopped)"
+		} else {
+			modeDetail = fmt.Sprintf("double-proxy violation in upstream mode (mihomo=%v doh=%v)", mihomoOn, dohOn)
+		}
+	case BackendLocal:
+		modePass = mihomoOn && dohOn
+		if modePass {
+			modeDetail = "local Cage fallback active (Mihomo + tunneled DoH running)"
+		} else {
+			modeDetail = fmt.Sprintf("local fallback incomplete (mihomo=%v doh=%v)", mihomoOn, dohOn)
+		}
+	}
+	checks = append(checks, CheckItem{
+		ID:      "egress_mode_valid",
+		Name:    "Single-Stack Egress Mode (Zero Double-Mihomo)",
+		Passed:  modePass,
+		Details: modeDetail,
+	})
+
+	// 4. DNS leak-free
+	dnsPass := false
+	dnsDetail := "DNS not verified"
+	if backend == BackendLocal {
+		dnsPass = dohOn
+		if dnsPass {
+			dnsDetail = fmt.Sprintf("local tunneled DoH active on %s via proxy", e.cfg.DoHListenAddr)
+		} else {
+			dnsDetail = "local DoH server not running"
+		}
+	} else if backend == BackendUpstream {
+		if pr != nil {
+			dnsPass = pr.DNSWorks
+		} else {
+			addrs, err := e.deps.ProbeEnv.ResolveExternalDNS(ctx, "api.github.com")
+			dnsPass = err == nil && len(addrs) > 0
+		}
+		if dnsPass {
+			dnsDetail = fmt.Sprintf("upstream gateway (%s) port-53 DNS verified", e.lastGW)
+		} else {
+			dnsDetail = "upstream gateway DNS resolution failed"
+		}
+	}
+	checks = append(checks, CheckItem{
+		ID:      "dns_leak_free",
+		Name:    "DNS Leak Protection",
+		Passed:  dnsPass,
+		Details: dnsDetail,
+	})
+
+	// 5. Exit IP verified
+	exitPass := geo != nil && geo.IP != "" && geo.CountryCode != ""
+	exitDetail := "no verified exit IP"
+	if exitPass {
+		exitDetail = fmt.Sprintf("exit=%s country=%s tz=%s via %s", geo.IP, geo.CountryCode, geo.Timezone, geo.Source)
+	}
+	checks = append(checks, CheckItem{
+		ID:      "exit_ip_verified",
+		Name:    "Public Exit IP Verified",
+		Passed:  exitPass,
+		Details: exitDetail,
+	})
+
+	// 6. No DIRECT leak / disallowed country check
+	noDirectPass := geo != nil && isExitAllowed(*geo, e.cfg.DisallowedExitCCs)
+	noDirectDetail := "exit IP matches non-direct policy (zero DIRECT fallback)"
+	if !noDirectPass {
+		noDirectDetail = "exit IP missing or matches disallowed direct region"
+	}
+	checks = append(checks, CheckItem{
+		ID:      "no_direct_leak",
+		Name:    "Zero DIRECT Fallback / Non-Direct Exit",
+		Passed:  noDirectPass,
+		Details: noDirectDetail,
+	})
+
+	// 7. Public UDP/QUIC blocked
+	quicBlocked := false
+	if pr != nil {
+		quicBlocked = pr.UDPQuicBlocked
+	} else {
+		quicBlocked = e.deps.ProbeEnv.CheckUDPQuicBlocked(ctx)
+	}
+	checks = append(checks, CheckItem{
+		ID:      "udp_quic_blocked",
+		Name:    "Public UDP/443 QUIC Blocked",
+		Passed:  quicBlocked,
+		Details: boolDetail(quicBlocked, "UDP/443 blocked", "UDP/443 QUIC leak detected"),
+	})
+
+	// 8. IPv6 blocked
+	ipv6Blocked := false
+	if pr != nil {
+		ipv6Blocked = pr.IPv6Blocked
+	} else {
+		ipv6Blocked = e.deps.ProbeEnv.CheckIPv6Blocked(ctx)
+	}
+	checks = append(checks, CheckItem{
+		ID:      "ipv6_blocked",
+		Name:    "IPv6 Egress Blocked",
+		Passed:  ipv6Blocked,
+		Details: boolDetail(ipv6Blocked, "IPv6 egress dropped", "IPv6 egress leak detected"),
+	})
+
+	// 9. Management plane & RFC1918 isolated
+	mgmtBlocked := false
+	if pr != nil {
+		mgmtBlocked = pr.MgmtPlaneBlocked
+	} else {
+		mgmtBlocked = e.deps.ProbeEnv.CheckTCPBlocked(ctx, e.cfg.MgmtProbeTarget)
+	}
+	checks = append(checks, CheckItem{
+		ID:      "mgmt_plane_isolated",
+		Name:    "Router Mgmt Plane (7777) & LAN Isolated",
+		Passed:  mgmtBlocked,
+		Details: boolDetail(mgmtBlocked, e.cfg.MgmtProbeTarget+" unreachable", e.cfg.MgmtProbeTarget+" exposed!"),
+	})
+
+	// 10. Exit Identity & Regional Habits synced
+	idPass := prof != nil && geo != nil && strings.EqualFold(prof.CountryCode, geo.CountryCode) && prof.Timezone != ""
+	idDetail := "exit identity not synced"
+	if idPass {
+		idDetail = fmt.Sprintf("TZ=%s LANG=%s LC_TIME=%s policy=%s", prof.Timezone, prof.Lang, prof.LCTime, prof.Policy)
+	}
+	checks = append(checks, CheckItem{
+		ID:      "identity_synced",
+		Name:    "Exit Identity & Regional Habits Synced",
+		Passed:  idPass,
+		Details: idDetail,
+	})
+
+	// 11. 90s EgressGate Lease Valid
+	leaseValid := e.status.GateState == GateOpen && e.status.LeaseExpiresAt != nil && e.status.LeaseExpiresAt.After(now)
+	leaseDetail := "gate closed or lease expired"
+	if leaseValid {
+		leaseDetail = fmt.Sprintf("valid until %s (remaining %s)", e.status.LeaseExpiresAt.Format(time.RFC3339), e.status.LeaseExpiresAt.Sub(now).Round(time.Second))
+	}
+	checks = append(checks, CheckItem{
+		ID:      "lease_valid",
+		Name:    "EgressGate 90s Lease Active",
+		Passed:  leaseValid,
+		Details: leaseDetail,
+	})
+
+	passed := 0
+	for _, c := range checks {
+		if c.Passed {
+			passed++
+		}
+	}
+	return CheckReport{
+		Timestamp:     now,
+		Mode:          e.cfg.Mode,
+		ActiveBackend: backend,
+		GateState:     e.status.GateState,
+		PassedCount:   passed,
+		TotalCount:    len(checks),
+		AllPassed:     passed == len(checks),
+		Checks:        checks,
+	}
+}
+
+// RunDaemonLoop starts the gate in Fail-Closed state, reconciles immediately,
+// and renews/re-verifies the 90-second lease until ctx is cancelled.
+func (e *Engine) RunDaemonLoop(ctx context.Context) error {
+	_ = e.CloseGate(ctx, "boot fail-closed lock")
+	_, _ = e.Reconcile(ctx)
+
+	interval := e.cfg.LeaseDuration() / 2
+	if interval < 15*time.Second {
+		interval = 15 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			_ = e.CloseGate(context.Background(), "daemon shutting down")
+			return ctx.Err()
+		case <-ticker.C:
+			_, _ = e.Reconcile(ctx)
+		}
+	}
+}
+
+func (e *Engine) persistStateLocked() {
+	if e.cfg.StatePath == "" {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(e.cfg.StatePath), 0755)
+	raw, err := json.MarshalIndent(e.status, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(e.cfg.StatePath, raw, 0644)
+}
+
+func isExitAllowed(geo identity.GeoInfo, disallowedCCs []string) bool {
+	ip := net.ParseIP(strings.TrimSpace(geo.IP))
+	if ip == nil || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		return false
+	}
+	cc := strings.ToUpper(strings.TrimSpace(geo.CountryCode))
+	if cc == "" {
+		return false
+	}
+	for _, bad := range disallowedCCs {
+		if strings.EqualFold(cc, strings.TrimSpace(bad)) {
+			return false
+		}
+	}
+	return true
+}
+
+func boolDetail(ok bool, okMsg, badMsg string) string {
+	if ok {
+		return okMsg
+	}
+	return badMsg
+}
+
+func splitHostPortDefault(target, defHost string, defPort int) (string, int) {
+	if target == "" {
+		return defHost, defPort
+	}
+	h, pStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return defHost, defPort
+	}
+	var p int
+	if _, err := fmt.Sscanf(pStr, "%d", &p); err != nil || p <= 0 {
+		p = defPort
+	}
+	return h, p
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Cage Fail-Closed EgressGate & ClashForge 1:1 Network Guardian
+After=network-online.target cage-seed.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cage-netd daemon
+Restart=always
+RestartSec=3
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Cage Early Boot Fail-Closed Egress Lock
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/cage-net/boot-lock.nft
+
+[Install]
+WantedBy=sysinit.target

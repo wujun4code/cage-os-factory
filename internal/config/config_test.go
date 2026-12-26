@@ -1,0 +1,73 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestValidateFallbackData_ValidAndLoopbackRejected(t *testing.T) {
+	validYAML := `
+proxies:
+  - name: jp-anytls
+    type: anytls
+    server: 203.0.113.10
+    port: 443
+    password: secret
+`
+	nodes, err := ValidateFallbackData([]byte(validYAML))
+	if err != nil {
+		t.Fatalf("expected valid fallback, got error: %v", err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(nodes))
+	}
+
+	// Loopback addresses must be strictly rejected
+	badHosts := []string{"127.0.0.1", "localhost", "::1", "0.0.0.0", "127.0.0.2"}
+	for _, h := range badHosts {
+		raw := "proxies:\n  - name: bad\n    type: socks5\n    server: " + h + "\n    port: 7890\n"
+		if _, err := ValidateFallbackData([]byte(raw)); err == nil {
+			t.Errorf("expected loopback host %q to be rejected", h)
+		}
+	}
+
+	// DIRECT proxy type must be rejected
+	directYAML := "proxies:\n  - name: bypass\n    type: direct\n    server: 1.2.3.4\n    port: 443\n"
+	if _, err := ValidateFallbackData([]byte(directYAML)); err == nil {
+		t.Errorf("expected direct proxy type to be rejected")
+	}
+
+	// Empty config must be rejected
+	if _, err := ValidateFallbackData([]byte("proxies: []\n")); err == nil {
+		t.Errorf("expected empty proxies to be rejected")
+	}
+}
+
+func TestRenderMihomoConfig_ZeroDirectFallback(t *testing.T) {
+	cfg := DefaultConfig()
+	nodes, err := ValidateFallbackData([]byte(`
+proxies:
+  - name: sg-vless
+    type: vless
+    server: edge.example.net
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+`))
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	rendered, err := RenderMihomoConfig(cfg, nodes)
+	if err != nil {
+		t.Fatalf("render failed: %v", err)
+	}
+	text := string(rendered)
+	if strings.Contains(strings.ToUpper(text), ",DIRECT") {
+		t.Fatalf("rendered mihomo config must NEVER contain DIRECT rule:\n%s", text)
+	}
+	if !strings.Contains(text, "MATCH,CAGE-PROXY") {
+		t.Fatalf("expected MATCH,CAGE-PROXY rule in rendered config:\n%s", text)
+	}
+	if !strings.Contains(text, "ipv6: false") {
+		t.Fatalf("expected ipv6: false in rendered config:\n%s", text)
+	}
+}

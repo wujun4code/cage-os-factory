@@ -1,0 +1,12 @@
+[Unit]
+Description=Cage Seed ISO (CIDATA) Zero-Knowledge Config Applier
+After=local-fs.target cloud-init.service
+Before=cage-netd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/cage/apply-seed.sh
+
+[Install]
+WantedBy=multi-user.target

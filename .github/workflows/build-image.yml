@@ -1,0 +1,152 @@
+name: Build Cage Base OS Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "Base OS"
+        required: true
+        default: "ubuntu-24.04-server"
+        type: choice
+        options:
+          - ubuntu-24.04-server
+      arch:
+        description: "CPU Architecture"
+        required: true
+        default: "amd64"
+        type: choice
+        options:
+          - amd64
+          - arm64
+      format:
+        description: "Virtualization Disk Format"
+        required: true
+        default: "vhdx"
+        type: choice
+        options:
+          - vhdx
+          - vmdk
+          - qcow2
+      tools:
+        description: "Comma-separated AI Vibe Coding tools to preinstall"
+        required: false
+        default: "claude-code,codex,antigravity,git,gh,node,python-uv,tmux,ripgrep"
+        type: string
+      force_rebuild:
+        description: "Force rebuild even if identical cached Release already exists"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-image-${{ inputs.os }}-${{ inputs.arch }}-${{ inputs.format }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      OS_NAME: ${{ inputs.os || 'ubuntu-24.04-server' }}
+      ARCH: ${{ inputs.arch || 'amd64' }}
+      FORMAT: ${{ inputs.format || 'vhdx' }}
+      TOOLS_CSV: ${{ inputs.tools || 'claude-code,codex,antigravity,git,gh,node,python-uv,tmux,ripgrep' }}
+      FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+      RELEASE_TAG: ${{ inputs.os || 'ubuntu-24.04-server' }}-${{ inputs.arch || 'amd64' }}-${{ inputs.format || 'vhdx' }}-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check existing cached Release
+        id: cache_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ "${FORCE_REBUILD}" == "true" ]]; then
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          WANT_HASH="$(printf '%s' "${TOOLS_CSV}" | tr ',' '\n' | sort -u | tr '\n' ',' | sha256sum | awk '{print $1}')"
+          MANIFEST_URL="$(gh release view "${RELEASE_TAG}" --json assets --jq '.assets[] | select(.name=="release-manifest.json") | .url' 2>/dev/null || true)"
+          if [[ -n "$MANIFEST_URL" ]]; then
+            EXISTING_HASH="$(curl -fsSL "$MANIFEST_URL" | jq -r '.tools_hash // ""' 2>/dev/null || true)"
+            if [[ "$EXISTING_HASH" == "$WANT_HASH" ]]; then
+              echo "Identical cached Release ${RELEASE_TAG} already exists (tools_hash=${WANT_HASH}). Reusing!"
+              echo "hit=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "hit=false" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        if: steps.cache_check.outputs.hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Run Go unit tests before building image
+        if: steps.cache_check.outputs.hit != 'true'
+        run: go test -v ./...
+
+      - name: Install image build host dependencies
+        if: steps.cache_check.outputs.hit != 'true'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            qemu-utils \
+            cloud-guest-utils \
+            gdisk \
+            parted \
+            e2fsprogs \
+            zip \
+            jq \
+            curl \
+            binfmt-support \
+            qemu-user-static
+
+      - name: Build customized Ubuntu 24.04 base image
+        if: steps.cache_check.outputs.hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x image/scripts/build-ubuntu-image.sh image/scripts/customize-root.sh image/scripts/apply-seed.sh image/scripts/cage-mount-host.sh
+          sudo -E env "PATH=$PATH" ./image/scripts/build-ubuntu-image.sh
+
+      - name: Publish base image to GitHub Releases
+        if: steps.cache_check.outputs.hit != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ASSET_NAME="$(jq -r '.asset_name' dist-image/release-manifest.json)"
+          ASSET_SHA="$(jq -r '.sha256' dist-image/release-manifest.json)"
+          BUILT_AT="$(jq -r '.built_at' dist-image/release-manifest.json)"
+
+          printf '%s\n' \
+            "## Cage OS Factory — Prebuilt Base Image (Zero Secrets)" \
+            "" \
+            "- **OS**: \`${OS_NAME}\`" \
+            "- **Arch**: \`${ARCH}\`" \
+            "- **Format**: \`${FORMAT}\` (Hyper-V Gen 2 UEFI compatible, Secure Boot Off)" \
+            "- **Preinstalled AI Vibe Coding Tools**: \`${TOOLS_CSV}\`" \
+            "- **Asset**: \`${ASSET_NAME}\`" \
+            "- **SHA256**: \`${ASSET_SHA}\`" \
+            "- **Built At**: \`${BUILT_AT}\`" \
+            "" \
+            "> This image contains **zero** user credentials, proxy configs, or SSH keys." \
+            "> Generate your local \`cage-seed.iso\` (CIDATA) and one-click launcher directly in your browser at:" \
+            "> https://wujun4code.github.io/cage-os-factory/" \
+            > dist-image/release-notes.md
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release delete "${RELEASE_TAG}" --yes --cleanup-tag
+          fi
+
+          gh release create "${RELEASE_TAG}" \
+            "dist-image/${ASSET_NAME}" \
+            "dist-image/SHA256SUMS.txt" \
+            "dist-image/release-manifest.json" \
+            --title "Cage Base Image: ${OS_NAME} (${ARCH} / ${FORMAT})" \
+            --notes-file dist-image/release-notes.md

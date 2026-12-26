@@ -1,0 +1,15 @@
+# Build outputs & temp dirs
+dist-image/
+work-image/
+web/node_modules/
+web/dist/
+*.vhdx
+*.vmdk
+*.qcow2
+*.iso
+*.raw
+*.exe
+
+# OS / Editor
+.DS_Store
+Thumbs.db
