@@ -71,3 +71,17 @@ proxies:
 		t.Fatalf("expected ipv6: false in rendered config:\n%s", text)
 	}
 }
+
+func TestDefaultConfig_DynamicMgmtProbeTarget(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.MgmtProbeTarget != "auto" {
+		t.Fatalf("expected default MgmtProbeTarget=\"auto\", got %q", cfg.MgmtProbeTarget)
+	}
+	if strings.Contains(cfg.MgmtProbeTarget, "192.168.10.1") {
+		t.Fatalf("default MgmtProbeTarget must not hardcode 192.168.10.1")
+	}
+	ports := cfg.EffectiveMgmtProbePorts()
+	if len(ports) != 3 || ports[0] != 7777 || ports[1] != 22 || ports[2] != 80 {
+		t.Fatalf("expected default management ports [7777 22 80], got %v", ports)
+	}
+}

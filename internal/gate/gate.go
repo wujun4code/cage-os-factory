@@ -206,17 +206,32 @@ func (e *Engine) stopLocalStackLocked() {
 }
 
 func (e *Engine) fwOpts(state firewall.State, gatewayIP string) firewall.Options {
-	mgmtHost, mgmtPort := splitHostPortDefault(e.cfg.MgmtProbeTarget, "192.168.10.1", 7777)
-	return firewall.Options{
-		State:         state,
-		AllowSSH:      e.cfg.AllowSSHInbound,
-		SSHPort:       e.cfg.SSHPort,
-		ProxyUser:     e.cfg.ProxyUser,
-		RedirPort:     e.cfg.RedirPort,
-		GatewayIP:     gatewayIP,
-		MgmtBlockIP:   mgmtHost,
-		MgmtBlockPort: mgmtPort,
+	gw := strings.TrimSpace(gatewayIP)
+	if gw == "" {
+		gw = strings.TrimSpace(e.lastGW)
 	}
+	mgmtHost, mgmtPorts := resolveFirewallMgmtBlock(gw, e.cfg.MgmtProbeTarget, e.cfg.EffectiveMgmtProbePorts())
+	return firewall.Options{
+		State:          state,
+		AllowSSH:       e.cfg.AllowSSHInbound,
+		SSHPort:        e.cfg.SSHPort,
+		ProxyUser:      e.cfg.ProxyUser,
+		RedirPort:      e.cfg.RedirPort,
+		GatewayIP:      gw,
+		MgmtBlockIP:    mgmtHost,
+		MgmtBlockPorts: mgmtPorts,
+	}
+}
+
+func (e *Engine) currentGateway() string {
+	if e.deps.ProbeEnv != nil {
+		if gw, err := e.deps.ProbeEnv.DefaultGateway(); err == nil && strings.TrimSpace(gw) != "" {
+			gw = strings.TrimSpace(gw)
+			e.lastGW = gw
+			return gw
+		}
+	}
+	return strings.TrimSpace(e.lastGW)
 }
 
 // SetMode updates the configured network mode and immediately reconciles the gate.
@@ -296,7 +311,7 @@ func (e *Engine) activateUpstreamLocked(ctx context.Context) error {
 	}
 	_ = e.deps.ResolvConf.RestoreUpstream(gw)
 
-	pr := probe.RunUpstreamBehaviorProbe(ctx, e.deps.ProbeEnv, e.cfg.MgmtProbeTarget, e.cfg.DisallowedExitCCs)
+	pr := probe.RunUpstreamBehaviorProbeWithPorts(ctx, e.deps.ProbeEnv, e.cfg.MgmtProbeTarget, e.cfg.EffectiveMgmtProbePorts(), e.cfg.DisallowedExitCCs)
 	if !pr.UpstreamHealthy {
 		return fmt.Errorf("upstream behavioral probe failed: %s", strings.Join(pr.FailureReasons, "; "))
 	}
@@ -350,7 +365,8 @@ func (e *Engine) activateLocalLocked(ctx context.Context) error {
 	}
 
 	// Lock firewall to local cage mode BEFORE starting Mihomo so zero direct leak is possible.
-	if err := e.deps.Firewall.Apply(ctx, e.fwOpts(firewall.StateLocal, "")); err != nil {
+	localGW := e.currentGateway()
+	if err := e.deps.Firewall.Apply(ctx, e.fwOpts(firewall.StateLocal, localGW)); err != nil {
 		return fmt.Errorf("apply local cage firewall: %w", err)
 	}
 
@@ -517,7 +533,14 @@ func (e *Engine) buildCheckReportLocked(ctx context.Context, backend ActiveBacke
 			dnsPass = err == nil && len(addrs) > 0
 		}
 		if dnsPass {
-			dnsDetail = fmt.Sprintf("upstream gateway (%s) port-53 DNS verified", e.lastGW)
+			gw := e.lastGW
+			if pr != nil && pr.GatewayIP != "" {
+				gw = pr.GatewayIP
+			}
+			if gw == "" {
+				gw = e.currentGateway()
+			}
+			dnsDetail = fmt.Sprintf("upstream gateway (%s) port-53 DNS verified", gw)
 		} else {
 			dnsDetail = "upstream gateway DNS resolution failed"
 		}
@@ -583,18 +606,39 @@ func (e *Engine) buildCheckReportLocked(ctx context.Context, backend ActiveBacke
 		Details: boolDetail(ipv6Blocked, "IPv6 egress dropped", "IPv6 egress leak detected"),
 	})
 
-	// 9. Management plane & RFC1918 isolated
+	// 9. Management plane & RFC1918 isolated (dynamically bound to active default gateway)
 	mgmtBlocked := false
+	mgmtDetail := "default gateway unavailable for management boundary probe"
 	if pr != nil {
 		mgmtBlocked = pr.MgmtPlaneBlocked
+		if mgmtBlocked {
+			mgmtDetail = fmt.Sprintf("gateway management targets unreachable (%s)", strings.Join(pr.MgmtTargets, ", "))
+		} else if len(pr.MgmtExposed) > 0 {
+			mgmtDetail = fmt.Sprintf("gateway management targets exposed: %s", strings.Join(pr.MgmtExposed, ", "))
+		}
 	} else {
-		mgmtBlocked = e.deps.ProbeEnv.CheckTCPBlocked(ctx, e.cfg.MgmtProbeTarget)
+		gw := e.currentGateway()
+		targets := probe.ResolveMgmtTargets(gw, e.cfg.MgmtProbeTarget, e.cfg.EffectiveMgmtProbePorts())
+		if len(targets) > 0 {
+			var exposed []string
+			for _, target := range targets {
+				if !e.deps.ProbeEnv.CheckTCPBlocked(ctx, target) {
+					exposed = append(exposed, target)
+				}
+			}
+			mgmtBlocked = len(exposed) == 0
+			if mgmtBlocked {
+				mgmtDetail = fmt.Sprintf("gateway management targets unreachable (%s)", strings.Join(targets, ", "))
+			} else {
+				mgmtDetail = fmt.Sprintf("gateway management targets exposed: %s", strings.Join(exposed, ", "))
+			}
+		}
 	}
 	checks = append(checks, CheckItem{
 		ID:      "mgmt_plane_isolated",
-		Name:    "Router Mgmt Plane (7777) & LAN Isolated",
+		Name:    "Router Mgmt Plane (7777/22/80) & LAN Isolated",
 		Passed:  mgmtBlocked,
-		Details: boolDetail(mgmtBlocked, e.cfg.MgmtProbeTarget+" unreachable", e.cfg.MgmtProbeTarget+" exposed!"),
+		Details: mgmtDetail,
 	})
 
 	// 10. Exit Identity & Regional Habits synced
@@ -701,17 +745,42 @@ func boolDetail(ok bool, okMsg, badMsg string) string {
 	return badMsg
 }
 
-func splitHostPortDefault(target, defHost string, defPort int) (string, int) {
-	if target == "" {
-		return defHost, defPort
+func resolveFirewallMgmtBlock(gatewayIP, target string, basePorts []int) (string, []int) {
+	ports := make([]int, 0, len(basePorts)+1)
+	seen := make(map[int]struct{})
+	addPort := func(p int) {
+		if p <= 0 || p > 65535 {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		ports = append(ports, p)
 	}
-	h, pStr, err := net.SplitHostPort(target)
-	if err != nil {
-		return defHost, defPort
+	for _, p := range basePorts {
+		addPort(p)
 	}
-	var p int
-	if _, err := fmt.Sscanf(pStr, "%d", &p); err != nil || p <= 0 {
-		p = defPort
+	if len(ports) == 0 {
+		addPort(7777)
+		addPort(22)
+		addPort(80)
 	}
-	return h, p
+
+	raw := strings.TrimSpace(target)
+	if raw == "" || strings.EqualFold(raw, "auto") {
+		return strings.TrimSpace(gatewayIP), ports
+	}
+	if h, pStr, err := net.SplitHostPort(raw); err == nil {
+		var p int
+		if _, err := fmt.Sscanf(pStr, "%d", &p); err == nil && p > 0 {
+			addPort(p)
+		}
+		h = strings.TrimSpace(h)
+		if h == "" || strings.EqualFold(h, "auto") {
+			return strings.TrimSpace(gatewayIP), ports
+		}
+		return h, ports
+	}
+	return raw, ports
 }

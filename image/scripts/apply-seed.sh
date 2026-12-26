@@ -66,7 +66,10 @@ if policy not in ("en_US_exit_locale", "follow_exit_full"):
     policy = "en_US_exit_locale"
 
 username = str(data.get("username", "agent")).strip() or "agent"
-mgmt_target = str(data.get("mgmt_probe_target", "192.168.10.1:7777")).strip() or "192.168.10.1:7777"
+mgmt_target = str(data.get("mgmt_probe_target", "auto")).strip() or "auto"
+mgmt_ports = data.get("mgmt_probe_ports")
+if not isinstance(mgmt_ports, list) or len(mgmt_ports) == 0:
+    mgmt_ports = [7777, 22, 80]
 disallowed = data.get("disallowed_exit_countries", ["CN"])
 if not isinstance(disallowed, list):
     disallowed = ["CN"]
@@ -89,6 +92,7 @@ cfg = {
     ],
     "lease_seconds": 90,
     "mgmt_probe_target": mgmt_target,
+    "mgmt_probe_ports": mgmt_ports,
     "disallowed_exit_countries": disallowed,
     "allow_ssh_inbound": True,
     "ssh_port": 22,

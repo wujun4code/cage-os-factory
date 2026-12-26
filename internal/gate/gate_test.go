@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,12 +52,20 @@ func (m *mockDoH) Stop() error                 { m.running = false; return nil }
 func (m *mockDoH) Running() bool               { return m.running }
 
 type mockProbeEnv struct {
-	upstreamOK bool
-	localGeo   identity.GeoInfo
-	localErr   error
+	gw           string
+	upstreamOK   bool
+	exposedAddrs map[string]bool
+	probedTCP    *[]string
+	localGeo     identity.GeoInfo
+	localErr     error
 }
 
-func (m mockProbeEnv) DefaultGateway() (string, error)                { return "192.168.10.1", nil }
+func (m mockProbeEnv) DefaultGateway() (string, error) {
+	if m.gw != "" {
+		return m.gw, nil
+	}
+	return "192.168.10.1", nil
+}
 func (m mockProbeEnv) CheckGatewayReachable(context.Context, string) bool { return m.upstreamOK }
 func (m mockProbeEnv) ResolveExternalDNS(context.Context, string) ([]string, error) {
 	if !m.upstreamOK {
@@ -63,9 +73,17 @@ func (m mockProbeEnv) ResolveExternalDNS(context.Context, string) ([]string, err
 	}
 	return []string{"1.1.1.1"}, nil
 }
-func (m mockProbeEnv) CheckTCPBlocked(context.Context, string) bool { return true }
-func (m mockProbeEnv) CheckUDPQuicBlocked(context.Context) bool     { return true }
-func (m mockProbeEnv) CheckIPv6Blocked(context.Context) bool        { return true }
+func (m mockProbeEnv) CheckTCPBlocked(_ context.Context, addr string) bool {
+	if m.probedTCP != nil {
+		*m.probedTCP = append(*m.probedTCP, addr)
+	}
+	if m.exposedAddrs != nil {
+		return !m.exposedAddrs[addr]
+	}
+	return true
+}
+func (m mockProbeEnv) CheckUDPQuicBlocked(context.Context) bool { return true }
+func (m mockProbeEnv) CheckIPv6Blocked(context.Context) bool    { return true }
 func (m mockProbeEnv) ResolveExitGeo(_ context.Context, proxyURL string) (identity.GeoInfo, error) {
 	if proxyURL != "" {
 		return m.localGeo, m.localErr
@@ -87,10 +105,11 @@ func (a *mockApplier) Apply(_ context.Context, p identity.Profile) error {
 
 type mockResolv struct {
 	mode string
+	gw   string
 }
 
 func (r *mockResolv) SetLocalDoH() error            { r.mode = "local"; return nil }
-func (r *mockResolv) RestoreUpstream(string) error  { r.mode = "upstream"; return nil }
+func (r *mockResolv) RestoreUpstream(gw string) error { r.mode = "upstream"; r.gw = gw; return nil }
 
 func writeValidFallback(t *testing.T, dir string) string {
 	t.Helper()
@@ -218,5 +237,109 @@ func TestEngine_FailClosed_WhenBothUpstreamAndFallbackFail(t *testing.T) {
 	}
 	if mh.Running() || dh.Running() {
 		t.Fatalf("expected local stack stopped after Fail-Closed lock")
+	}
+}
+
+func TestEngine_AutoMode_HyperVVirtualRouterGateway192168771(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeAuto
+	cfg.FallbackPath = writeValidFallback(t, tmp)
+	cfg.RuntimeMihomoPath = filepath.Join(tmp, "mihomo.yaml")
+	cfg.StatePath = filepath.Join(tmp, "state.json")
+
+	var probed []string
+	fwExec := &mockFWExec{}
+	mh := &mockMihomo{running: true} // verify auto-upstream shuts down local Mihomo
+	dh := &mockDoH{running: true}    // verify auto-upstream shuts down local DoH
+	ap := &mockApplier{}
+	rs := &mockResolv{}
+
+	eng := NewEngine(cfg, Dependencies{
+		Firewall: firewall.NewManager(fwExec),
+		Mihomo:   mh,
+		DoH:      dh,
+		ProbeEnv: mockProbeEnv{
+			gw:           "192.168.77.1",
+			upstreamOK:   true,
+			exposedAddrs: map[string]bool{},
+			probedTCP:    &probed,
+		},
+		IdentityApp: ap,
+		ResolvConf:  rs,
+		Clock:       func() time.Time { return time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC) },
+	})
+
+	st, err := eng.Reconcile(context.Background())
+	if err != nil {
+		t.Fatalf("Reconcile on 192.168.77.1 failed: %v", err)
+	}
+	if st.GateState != GateOpen || st.ActiveBackend != BackendUpstream {
+		t.Fatalf("expected OPEN + upstream on 192.168.77.1, got %+v", st)
+	}
+	if mh.Running() || dh.Running() {
+		t.Fatalf("expected local Mihomo & DoH stopped in upstream mode")
+	}
+	if rs.mode != "upstream" || rs.gw != "192.168.77.1" {
+		t.Fatalf("expected resolv.conf restored to 192.168.77.1, got %+v", rs)
+	}
+
+	wantProbed := []string{"192.168.77.1:7777", "192.168.77.1:22", "192.168.77.1:80"}
+	if !reflect.DeepEqual(probed, wantProbed) {
+		t.Fatalf("expected dynamic management probes %v, got %v", wantProbed, probed)
+	}
+	if !strings.Contains(fwExec.lastRules, "ip daddr 192.168.77.1 tcp dport { 7777, 22, 80 } drop") {
+		t.Fatalf("expected nftables rule blocking 192.168.77.1:{7777,22,80}, got:\n%s", fwExec.lastRules)
+	}
+	if strings.Contains(fwExec.lastRules, "192.168.10.1") {
+		t.Fatalf("nftables ruleset for 192.168.77.1 must never contain hardcoded 192.168.10.1:\n%s", fwExec.lastRules)
+	}
+	if st.LastReport == nil || !st.LastReport.AllPassed || st.LastReport.PassedCount != 11 || st.LastReport.TotalCount != 11 {
+		t.Fatalf("expected 11/11 checks passed on 192.168.77.1, got %+v", st.LastReport)
+	}
+
+	// Standalone RunCheck() must also pass 11/11 using dynamic gateway 192.168.77.1
+	probed = nil
+	report := eng.RunCheck(context.Background())
+	if !report.AllPassed || report.PassedCount != 11 {
+		t.Fatalf("expected standalone RunCheck 11/11 passed on 192.168.77.1, got %+v", report)
+	}
+	if !reflect.DeepEqual(probed, wantProbed) {
+		t.Fatalf("expected standalone RunCheck to probe %v, got %v", wantProbed, probed)
+	}
+}
+
+func TestEngine_AutoMode_LabGatewayExposedMgmt_FailsOverToLocal(t *testing.T) {
+	tmp := t.TempDir()
+	cfg := config.DefaultConfig()
+	cfg.Mode = config.ModeAuto
+	cfg.FallbackPath = writeValidFallback(t, tmp)
+	cfg.RuntimeMihomoPath = filepath.Join(tmp, "mihomo.yaml")
+	cfg.StatePath = filepath.Join(tmp, "state.json")
+
+	mh := &mockMihomo{}
+	dh := &mockDoH{}
+	eng := NewEngine(cfg, Dependencies{
+		Firewall: firewall.NewManager(&mockFWExec{}),
+		Mihomo:   mh,
+		DoH:      dh,
+		ProbeEnv: mockProbeEnv{
+			gw:           "192.168.77.1",
+			upstreamOK:   true,
+			exposedAddrs: map[string]bool{"192.168.77.1:7777": true}, // Cage mode OFF on lab router
+			localGeo:     identity.GeoInfo{IP: "198.51.100.77", CountryCode: "US", Timezone: "America/Los_Angeles", Source: "ipinfo.io"},
+		},
+		IdentityApp: &mockApplier{},
+		ResolvConf:  &mockResolv{},
+		Clock:       func() time.Time { return time.Date(2026, 12, 27, 6, 0, 0, 0, time.UTC) },
+	})
+
+	// Exposed 192.168.77.1:7777 fails upstream AND fails Check #9 in local mode if still reachable -> stays Fail-Closed!
+	st, err := eng.Reconcile(context.Background())
+	if err == nil {
+		t.Fatalf("expected Fail-Closed when 192.168.77.1:7777 remains exposed, got %+v", st)
+	}
+	if st.GateState != GateClosed {
+		t.Fatalf("expected GateClosed when mgmt plane exposed, got %+v", st)
 	}
 }

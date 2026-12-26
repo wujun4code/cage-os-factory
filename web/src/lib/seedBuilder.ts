@@ -79,7 +79,8 @@ export function buildSeedBundle(cfg: SeedConfig, now = new Date()): GeneratedSee
     identity_policy: cfg.identityPolicy,
     workspace_git: cfg.enableWorkspace,
     host_share_mount: cfg.enableHostShare,
-    mgmt_probe_target: '192.168.10.1:7777',
+    mgmt_probe_target: 'auto',
+    mgmt_probe_ports: [7777, 22, 80],
     disallowed_exit_countries: ['CN'],
     fallback_proxies: cfg.proxies,
   };

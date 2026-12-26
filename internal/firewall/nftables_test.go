@@ -42,15 +42,15 @@ func TestBuildRuleset_AllStatesFailClosed(t *testing.T) {
 	}
 
 	upstream := BuildRuleset(Options{
-		State:         StateUpstream,
-		AllowSSH:      true,
-		GatewayIP:     "192.168.10.1",
-		MgmtBlockIP:   "192.168.10.1",
-		MgmtBlockPort: 7777,
+		State:          StateUpstream,
+		AllowSSH:       true,
+		GatewayIP:      "192.168.77.1",
+		MgmtBlockPorts: []int{7777, 22, 80},
 	})
 	for _, want := range []string{
-		"ip daddr 192.168.10.1 tcp dport 7777 drop",
-		"ip daddr 192.168.10.1 udp dport 53 accept",
+		"ip daddr 192.168.77.1 tcp dport { 7777, 22, 80 } drop",
+		"ip daddr 192.168.77.1 udp dport 53 accept",
+		"ip daddr 192.168.77.1 tcp dport 53 accept",
 		"meta nfproto ipv6 drop",
 		"udp dport 443 drop",
 		"meta l4proto tcp accept",
@@ -58,5 +58,19 @@ func TestBuildRuleset_AllStatesFailClosed(t *testing.T) {
 		if !strings.Contains(upstream, want) {
 			t.Errorf("upstream ruleset missing %q:\n%s", want, upstream)
 		}
+	}
+	if strings.Contains(upstream, "192.168.10.1") {
+		t.Errorf("upstream ruleset for 192.168.77.1 must not hardcode 192.168.10.1:\n%s", upstream)
+	}
+
+	// Empty gateway/mgmt in local mode must NOT inject hardcoded 192.168.10.1
+	localNoGW := BuildRuleset(Options{
+		State:     StateLocal,
+		AllowSSH:  true,
+		ProxyUser: "cage-proxy",
+		RedirPort: 7892,
+	})
+	if strings.Contains(localNoGW, "192.168.10.1") {
+		t.Errorf("local ruleset without gateway must not hardcode 192.168.10.1:\n%s", localNoGW)
 	}
 }

@@ -39,8 +39,13 @@ const (
 	DefaultMixedPort         = 7890
 	DefaultRedirPort         = 7892
 	DefaultDoHListenAddr     = "127.0.0.1:53"
-	DefaultMgmtProbeTarget   = "192.168.10.1:7777"
+	DefaultMgmtProbeTarget   = "auto"
 )
+
+// DefaultMgmtProbePorts returns the default router management ports that must be unreachable from the Cage VM.
+func DefaultMgmtProbePorts() []int {
+	return []int{7777, 22, 80}
+}
 
 type Config struct {
 	Mode               NetworkMode    `yaml:"mode" json:"mode"`
@@ -57,6 +62,7 @@ type Config struct {
 	DoHEndpoints       []string       `yaml:"doh_endpoints" json:"doh_endpoints"`
 	LeaseSeconds       int            `yaml:"lease_seconds" json:"lease_seconds"`
 	MgmtProbeTarget    string         `yaml:"mgmt_probe_target" json:"mgmt_probe_target"`
+	MgmtProbePorts     []int          `yaml:"mgmt_probe_ports,omitempty" json:"mgmt_probe_ports,omitempty"`
 	DisallowedExitCCs  []string       `yaml:"disallowed_exit_countries" json:"disallowed_exit_countries"`
 	AllowSSHInbound    bool           `yaml:"allow_ssh_inbound" json:"allow_ssh_inbound"`
 	SSHPort            int            `yaml:"ssh_port" json:"ssh_port"`
@@ -81,6 +87,7 @@ func DefaultConfig() Config {
 		},
 		LeaseSeconds:      int(DefaultLeaseDuration.Seconds()),
 		MgmtProbeTarget:   DefaultMgmtProbeTarget,
+		MgmtProbePorts:    DefaultMgmtProbePorts(),
 		DisallowedExitCCs: []string{"CN"},
 		AllowSSHInbound:   true,
 		SSHPort:           22,
@@ -153,6 +160,9 @@ func (c *Config) ApplyDefaults() {
 	if c.MgmtProbeTarget == "" {
 		c.MgmtProbeTarget = def.MgmtProbeTarget
 	}
+	if len(c.MgmtProbePorts) == 0 {
+		c.MgmtProbePorts = DefaultMgmtProbePorts()
+	}
 	if c.SSHPort == 0 {
 		c.SSHPort = def.SSHPort
 	}
@@ -175,7 +185,22 @@ func (c Config) Validate() error {
 	if c.RedirPort < 1 || c.RedirPort > 65535 {
 		return fmt.Errorf("invalid redir_port: %d", c.RedirPort)
 	}
+	for _, p := range c.MgmtProbePorts {
+		if p < 1 || p > 65535 {
+			return fmt.Errorf("invalid mgmt_probe_ports entry: %d", p)
+		}
+	}
 	return nil
+}
+
+// EffectiveMgmtProbePorts returns a copy of configured management probe ports (defaulting to 7777, 22, 80).
+func (c Config) EffectiveMgmtProbePorts() []int {
+	if len(c.MgmtProbePorts) == 0 {
+		return DefaultMgmtProbePorts()
+	}
+	out := make([]int, len(c.MgmtProbePorts))
+	copy(out, c.MgmtProbePorts)
+	return out
 }
 
 func (c Config) LeaseDuration() time.Duration {

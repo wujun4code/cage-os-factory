@@ -6,21 +6,29 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/wujun4code/cage-os-factory/internal/identity"
 )
 
+// DefaultMgmtPorts are the router management ports verified as unreachable on the active default gateway.
+var DefaultMgmtPorts = []int{7777, 22, 80}
+
 // Result captures the behavioral detection outcome for an upstream ClashForge router (Option A).
 // Note: This strictly NEVER queries router control API 7777 for configuration; it only verifies
-// that port 7777, direct public UDP/QUIC, and IPv6 are properly blocked while DNS/egress work cleanly.
+// that gateway management ports (7777/22/80), direct public UDP/QUIC, and IPv6 are properly blocked
+// while DNS/egress work cleanly.
 type Result struct {
 	GatewayIP         string           `json:"gateway_ip"`
 	GatewayReachable  bool             `json:"gateway_reachable"`
 	DNSWorks          bool             `json:"dns_works"`
+	MgmtTargets       []string         `json:"mgmt_targets,omitempty"`
+	MgmtExposed       []string         `json:"mgmt_exposed,omitempty"`
 	MgmtPlaneBlocked  bool             `json:"mgmt_plane_blocked"`
 	UDPQuicBlocked    bool             `json:"udp_quic_blocked"`
 	IPv6Blocked       bool             `json:"ipv6_blocked"`
@@ -57,17 +65,35 @@ func (e *SystemEnv) DefaultGateway() (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return ParseProcNetRouteGateway(f)
+}
+
+// ParseProcNetRouteGateway parses Linux /proc/net/route and returns the active default IPv4 gateway
+// with the lowest route metric (preferring UP+GATEWAY routes).
+func ParseProcNetRouteGateway(r io.Reader) (string, error) {
+	sc := bufio.NewScanner(r)
 	if !sc.Scan() {
 		return "", errors.New("empty /proc/net/route")
 	}
+	bestGW := ""
+	bestMetric := int(^uint(0) >> 1)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) < 3 {
+		if len(fields) < 4 {
 			continue
 		}
 		if fields[1] != "00000000" {
 			continue
+		}
+		// If Mask column is present, ensure it is 0.0.0.0
+		if len(fields) >= 8 && fields[7] != "00000000" {
+			continue
+		}
+		// Require RTF_UP (0x1) and RTF_GATEWAY (0x2) flags when parseable
+		if flags, err := strconv.ParseUint(fields[3], 16, 32); err == nil {
+			if flags&0x0003 != 0x0003 {
+				continue
+			}
 		}
 		gwHex := fields[2]
 		raw, err := hex.DecodeString(gwHex)
@@ -76,11 +102,75 @@ func (e *SystemEnv) DefaultGateway() (string, error) {
 		}
 		// /proc/net/route stores IPv4 in little-endian hex on little-endian hosts
 		ip := net.IPv4(raw[3], raw[2], raw[1], raw[0])
-		if !ip.IsUnspecified() {
-			return ip.String(), nil
+		if ip.IsUnspecified() {
+			continue
+		}
+		metric := 0
+		if len(fields) >= 7 {
+			if m, err := strconv.Atoi(fields[6]); err == nil && m >= 0 {
+				metric = m
+			}
+		}
+		if bestGW == "" || metric < bestMetric {
+			bestGW = ip.String()
+			bestMetric = metric
 		}
 	}
-	return "", errors.New("no default ipv4 gateway found")
+	if bestGW == "" {
+		return "", errors.New("no default ipv4 gateway found")
+	}
+	return bestGW, nil
+}
+
+// ResolveMgmtTargets builds the list of router management endpoints that must be unreachable.
+// It always includes <gatewayIP>:<port> for every management port (default 7777, 22, 80) and
+// never falls back to any hardcoded LAN IP. If mgmtTarget specifies an explicit override host/port
+// (other than "" or "auto"), it is included as well.
+func ResolveMgmtTargets(gatewayIP, mgmtTarget string, ports []int) []string {
+	if len(ports) == 0 {
+		ports = DefaultMgmtPorts
+	}
+	gw := strings.TrimSpace(gatewayIP)
+	rawTarget := strings.TrimSpace(mgmtTarget)
+
+	seen := make(map[string]struct{})
+	out := make([]string, 0, len(ports)+1)
+	add := func(host string, port int) {
+		host = strings.TrimSpace(host)
+		if host == "" || port <= 0 || port > 65535 {
+			return
+		}
+		addr := net.JoinHostPort(host, strconv.Itoa(port))
+		if _, ok := seen[addr]; ok {
+			return
+		}
+		seen[addr] = struct{}{}
+		out = append(out, addr)
+	}
+
+	if gw != "" {
+		for _, p := range ports {
+			add(gw, p)
+		}
+	}
+
+	if rawTarget != "" && !strings.EqualFold(rawTarget, "auto") {
+		if h, pStr, err := net.SplitHostPort(rawTarget); err == nil {
+			p, err := strconv.Atoi(pStr)
+			if err == nil && p > 0 && p <= 65535 {
+				if h == "" || strings.EqualFold(h, "auto") {
+					add(gw, p)
+				} else {
+					add(h, p)
+				}
+			}
+		} else {
+			for _, p := range ports {
+				add(rawTarget, p)
+			}
+		}
+	}
+	return out
 }
 
 func (e *SystemEnv) CheckGatewayReachable(ctx context.Context, gw string) bool {
@@ -167,8 +257,13 @@ func (e *SystemEnv) ResolveExitGeo(ctx context.Context, proxyURL string) (identi
 	return res.Resolve(ctx, proxyURL)
 }
 
-// RunUpstreamBehaviorProbe executes the Option-A behavioral detection against the LAN gateway.
+// RunUpstreamBehaviorProbe executes the Option-A behavioral detection against the active LAN gateway.
 func RunUpstreamBehaviorProbe(ctx context.Context, env Environment, mgmtTarget string, disallowedCCs []string) Result {
+	return RunUpstreamBehaviorProbeWithPorts(ctx, env, mgmtTarget, DefaultMgmtPorts, disallowedCCs)
+}
+
+// RunUpstreamBehaviorProbeWithPorts executes the Option-A behavioral detection with explicit management ports.
+func RunUpstreamBehaviorProbeWithPorts(ctx context.Context, env Environment, mgmtTarget string, mgmtPorts []int, disallowedCCs []string) Result {
 	res := Result{}
 	gw, err := env.DefaultGateway()
 	if err != nil || gw == "" {
@@ -189,12 +284,21 @@ func RunUpstreamBehaviorProbe(ctx context.Context, env Environment, mgmtTarget s
 		res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("upstream port-53 DNS resolution failed: %v", err))
 	}
 
-	if mgmtTarget == "" {
-		mgmtTarget = "192.168.10.1:7777"
+	targets := ResolveMgmtTargets(gw, mgmtTarget, mgmtPorts)
+	res.MgmtTargets = targets
+	res.MgmtPlaneBlocked = len(targets) > 0
+	for _, target := range targets {
+		if !env.CheckTCPBlocked(ctx, target) {
+			res.MgmtPlaneBlocked = false
+			res.MgmtExposed = append(res.MgmtExposed, target)
+		}
 	}
-	res.MgmtPlaneBlocked = env.CheckTCPBlocked(ctx, mgmtTarget)
 	if !res.MgmtPlaneBlocked {
-		res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("router management plane %s is reachable (expected blocked)", mgmtTarget))
+		if len(res.MgmtExposed) > 0 {
+			res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("router management plane reachable (expected blocked): %s", strings.Join(res.MgmtExposed, ", ")))
+		} else {
+			res.FailureReasons = append(res.FailureReasons, "router management plane targets could not be resolved")
+		}
 	}
 
 	res.UDPQuicBlocked = env.CheckUDPQuicBlocked(ctx)

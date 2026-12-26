@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -26,6 +27,7 @@ type Options struct {
 	GatewayIP      string
 	MgmtBlockIP    string
 	MgmtBlockPort  int
+	MgmtBlockPorts []int
 	AllowDNSServer string
 }
 
@@ -72,12 +74,11 @@ func BuildRuleset(opts Options) string {
 	if opts.ProxyUser == "" {
 		opts.ProxyUser = "cage-proxy"
 	}
-	if opts.MgmtBlockIP == "" {
-		opts.MgmtBlockIP = "192.168.10.1"
+	mgmtBlockIP := strings.TrimSpace(opts.MgmtBlockIP)
+	if mgmtBlockIP == "" {
+		mgmtBlockIP = strings.TrimSpace(opts.GatewayIP)
 	}
-	if opts.MgmtBlockPort <= 0 {
-		opts.MgmtBlockPort = 7777
-	}
+	mgmtPorts := normalizePorts(opts.MgmtBlockPorts, opts.MgmtBlockPort)
 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("table inet %s\n", TableName))
@@ -134,7 +135,7 @@ func BuildRuleset(opts Options) string {
 		b.WriteString("    meta nfproto ipv6 drop\n")
 		b.WriteString("    ip protocol icmp drop\n")
 		b.WriteString("    udp dport 443 drop\n")
-		b.WriteString(fmt.Sprintf("    ip daddr %s tcp dport %d drop\n", opts.MgmtBlockIP, opts.MgmtBlockPort))
+		writeMgmtDropRules(&b, opts.GatewayIP, mgmtBlockIP, mgmtPorts)
 		b.WriteString("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n")
 		// Permit ONLY the local Mihomo process (running as cage-proxy) to reach remote proxy servers.
 		b.WriteString(fmt.Sprintf("    meta skuid \"%s\" accept\n", opts.ProxyUser))
@@ -167,7 +168,7 @@ func BuildRuleset(opts Options) string {
 		b.WriteString("    meta nfproto ipv6 drop\n")
 		b.WriteString("    udp dport 443 drop\n")
 		b.WriteString("    ip protocol icmp drop\n")
-		b.WriteString(fmt.Sprintf("    ip daddr %s tcp dport %d drop\n", opts.MgmtBlockIP, opts.MgmtBlockPort))
+		writeMgmtDropRules(&b, opts.GatewayIP, mgmtBlockIP, mgmtPorts)
 		// Allow DNS strictly to the detected upstream gateway / configured DHCP DNS server on port 53.
 		if opts.GatewayIP != "" {
 			b.WriteString(fmt.Sprintf("    ip daddr %s udp dport 53 accept\n", opts.GatewayIP))
@@ -185,6 +186,64 @@ func BuildRuleset(opts Options) string {
 
 	b.WriteString("}\n")
 	return b.String()
+}
+
+func normalizePorts(ports []int, legacyPort int) []int {
+	seen := make(map[int]struct{})
+	out := make([]int, 0, len(ports)+3)
+	add := func(p int) {
+		if p <= 0 || p > 65535 {
+			return
+		}
+		if _, ok := seen[p]; ok {
+			return
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	for _, p := range ports {
+		add(p)
+	}
+	if len(out) == 0 {
+		if legacyPort > 0 {
+			add(legacyPort)
+		} else {
+			add(7777)
+			add(22)
+			add(80)
+		}
+	} else if legacyPort > 0 {
+		add(legacyPort)
+	}
+	return out
+}
+
+func writeMgmtDropRules(b *strings.Builder, gatewayIP, mgmtBlockIP string, ports []int) {
+	if len(ports) == 0 {
+		return
+	}
+	portExpr := strconv.Itoa(ports[0])
+	if len(ports) > 1 {
+		parts := make([]string, len(ports))
+		for i, p := range ports {
+			parts[i] = strconv.Itoa(p)
+		}
+		portExpr = "{ " + strings.Join(parts, ", ") + " }"
+	}
+	emitted := make(map[string]struct{})
+	emit := func(ip string) {
+		ip = strings.TrimSpace(ip)
+		if ip == "" {
+			return
+		}
+		if _, ok := emitted[ip]; ok {
+			return
+		}
+		emitted[ip] = struct{}{}
+		b.WriteString(fmt.Sprintf("    ip daddr %s tcp dport %s drop\n", ip, portExpr))
+	}
+	emit(gatewayIP)
+	emit(mgmtBlockIP)
 }
 
 // Manager wraps Executor to apply and inspect Cage nftables rules.

@@ -375,6 +375,12 @@ textarea {
   color: #fde68a;
 }
 
+.alert-sky {
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+}
+
 .btn-row {
   display: flex;
   flex-wrap: wrap;

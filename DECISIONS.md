@@ -63,3 +63,18 @@
   - 因公开无鉴权 Linux Runner 环境中无法直接拉取需要 Google 账号鉴权的私有安装包，镜像内预置 `/usr/local/bin/antigravity-install` 引导命令，同时直接预装最新可用的 `@anthropic-ai/claude-code`、`@openai/codex`、`gh`、`node` (22 LTS)、`python3` + `uv`、`tmux`、`ripgrep`，确保 GitHub Actions 构建 100% 稳定可重复。
 - **Windows 11 路线图配方**：
   - 在网页 Step 1 提供可直接展开预览并下载的 `autounattend.xml` 模板，让用户提前体验多 OS 扩展能力，同时将当前完整闭环聚焦在 Ubuntu Server 24.04 LTS。
+
+---
+
+## 7. 动态默认网关行为探测与本地 `ClashForge-LAN` 双机实验室适配
+
+- **决策**：
+  1. **彻底移除硬编码网关 `192.168.10.1`，改为全动态默认 IPv4 网关探测**：
+     - 将 `config.yaml` / `cage-config.yaml` 的 `mgmt_probe_target` 默认值改为 `"auto"`，并新增 `mgmt_probe_ports`（默认 `[7777, 22, 80]`）。
+     - `cage-netd` 运行时通过 `/proc/net/route` 动态解析最低 Metric 的有效默认 IPv4 网关（如本地 Hyper-V 虚拟路由器实验室的 `192.168.77.1`，或真实家庭路由器的 `192.168.10.1`），在 `nftables` 出站规则与行为自检（含 11 项自检第 9 项 `mgmt_plane_isolated`）中统一对 `<默认网关>:{7777, 22, 80}` 施加并验证阻断隔离；只要任一管理端口可直连即判定上游不健康或 Fail-Closed。
+     - 当上游 `192.168.77.1` ClashForge 虚拟路由器开启 Cage 模式时，`auto` 模式可 100% 通过全部 11 项安全自检并自动关闭本地 Mihomo/DoH 切换为 `upstream` 模式。
+  2. **`Start-CageVM-HyperV.ps1` 优先发现 `ClashForge-LAN` 实验室交换机**：
+     - 扫描本机 Hyper-V 虚拟交换机时，优先检测是否存在 `ClashForge-LAN`，若存在则排在第一位并默认/高亮推荐为 `[推荐：本地 ClashForge 虚拟路由器实验室]`；同时完整保留所有 External 外部交换机选项（用于直连真实家庭路由器）以及 `-SwitchName` 命令行参数直传，并对已存在 VM 自动同步切换挂载交换机。
+     - 严格保持 Windows PowerShell 5.1 兼容性（UTF-8 BOM + CRLF、无 PS7+ 运算符），并通过 PowerShell 5.1 AST 解析器与 Vitest 单元测试双验证。
+  3. **前端 Step 4 增补双机实验室闭环指引**：
+     - 在 Hyper-V 交付卡片中提供直达本地 ClashForge Hyper-V 虚拟路由器页面的指引（先建 `ClashForge-LAN` 交换机 → 双击脚本自动接入 → 在 `http://192.168.77.1:7777` 勾选开启 Cage 模式），实现零改动家庭主路由即可完成全链路实测。

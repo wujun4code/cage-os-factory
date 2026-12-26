@@ -1018,6 +1018,23 @@ export default function App() {
                     >
                       <Play size={16} /> 3. 下载双击入口 (一键启动Hyper-V虚拟机.bat)
                     </button>
+                    <div className="alert alert-sky" style={{ marginTop: 4, marginBottom: 0 }}>
+                      <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <div>
+                        <strong>本地 ClashForge 虚拟路由器实验室指引：</strong>
+                        若使用本地{' '}
+                        <a
+                          href="https://wujun4code.github.io/clashforge/hyperv/"
+                          target="_blank"
+                          rel="noreferrer"
+                          style={{ color: '#38bdf8', textDecoration: 'underline' }}
+                        >
+                          ClashForge Hyper-V 虚拟路由器
+                        </a>{' '}
+                        做全链路实验，请先启动虚拟路由器建好 <code>ClashForge-LAN</code> 交换机，再双击本脚本即可自动优先选中接入，并在{' '}
+                        <code>http://192.168.77.1:7777</code> 勾选开启 Cage 模式。
+                      </div>
+                    </div>
                   </>
                 )}
 
@@ -1077,7 +1094,8 @@ export default function App() {
                 <strong><code>一键启动Hyper-V虚拟机.bat</code></strong> 放进同一个目录。
               </li>
               <li>
-                双击 <code>一键启动Hyper-V虚拟机.bat</code>（自动提权管理员），脚本会自动解压 VHDX、优先挂载外部虚拟交换机（接入 ClashForge 局域网）、创建 Generation 2 虚拟机并启动。
+                双击 <code>一键启动Hyper-V虚拟机.bat</code>（自动提权管理员），脚本会自动解压 VHDX、优先挂载{' '}
+                <code>ClashForge-LAN</code> 本地虚拟路由器交换机（或外部虚拟交换机连接真实家庭路由器）、创建 Generation 2 虚拟机并启动。
               </li>
               <li>
                 等待约 20~40 秒自动打印虚拟机 IP 后，直接执行 <code>ssh {username}@&lt;VM_IP&gt;</code>，运行{' '}
