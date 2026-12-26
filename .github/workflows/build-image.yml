@@ -103,9 +103,11 @@ jobs:
             e2fsprogs \
             zip \
             jq \
-            curl \
-            binfmt-support \
-            qemu-user-static
+            curl
+          if [[ "${ARCH}" == "arm64" ]]; then
+            sudo apt-get install -y --no-install-recommends qemu-user-binfmt || \
+              sudo apt-get install -y --no-install-recommends binfmt-support qemu-user-static
+          fi
 
       - name: Build customized Ubuntu 24.04 base image
         if: steps.cache_check.outputs.hit != 'true'

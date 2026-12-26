@@ -155,7 +155,7 @@ if [[ -L "$MNT/etc/resolv.conf" || -f "$MNT/etc/resolv.conf" ]]; then
 fi
 cp /etc/resolv.conf "$MNT/etc/resolv.conf"
 
-if [[ "$ARCH" == "arm64" && "$(uname -m)" != "aarch64" ]]; then
+if [[ "$ARCH" == "arm64" && "$(uname -m)" != "aarch64" && -f /usr/bin/qemu-aarch64-static ]]; then
   cp /usr/bin/qemu-aarch64-static "$MNT/usr/bin/qemu-aarch64-static"
 fi
 
