@@ -316,6 +316,8 @@ type Applier interface {
 type SystemApplier struct {
 	DefaultLocalePath string
 	ProfileScriptPath string
+	SetTimezone       func(ctx context.Context, tz string) error
+	SkipLocaleGen     bool
 }
 
 func NewSystemApplier() *SystemApplier {
@@ -327,7 +329,11 @@ func NewSystemApplier() *SystemApplier {
 
 func (a *SystemApplier) Apply(ctx context.Context, profile Profile) error {
 	if profile.Timezone != "" {
-		if _, err := exec.LookPath("timedatectl"); err == nil {
+		if a.SetTimezone != nil {
+			if err := a.SetTimezone(ctx, profile.Timezone); err != nil {
+				return err
+			}
+		} else if _, err := exec.LookPath("timedatectl"); err == nil {
 			cmd := exec.CommandContext(ctx, "timedatectl", "set-timezone", profile.Timezone)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				return fmt.Errorf("timedatectl set-timezone %s failed: %w: %s", profile.Timezone, err, strings.TrimSpace(string(out)))
@@ -336,8 +342,10 @@ func (a *SystemApplier) Apply(ctx context.Context, profile Profile) error {
 	}
 
 	// Best-effort ensure target locale is generated when locale-gen exists.
-	if _, err := exec.LookPath("locale-gen"); err == nil && profile.LCTime != "" && profile.LCTime != "en_US.UTF-8" {
-		_ = exec.CommandContext(ctx, "locale-gen", profile.LCTime).Run()
+	if !a.SkipLocaleGen {
+		if _, err := exec.LookPath("locale-gen"); err == nil && profile.LCTime != "" && profile.LCTime != "en_US.UTF-8" {
+			_ = exec.CommandContext(ctx, "locale-gen", profile.LCTime).Run()
+		}
 	}
 
 	if a.DefaultLocalePath != "" {

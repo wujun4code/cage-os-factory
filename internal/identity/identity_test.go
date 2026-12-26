@@ -61,13 +61,22 @@ func TestResolver_MultiSourceFailover(t *testing.T) {
 
 func TestSystemApplier_WritesLocaleFiles(t *testing.T) {
 	tmp := t.TempDir()
+	var appliedTZ string
 	applier := &SystemApplier{
 		DefaultLocalePath: filepath.Join(tmp, "locale"),
 		ProfileScriptPath: filepath.Join(tmp, "cage-locale.sh"),
+		SkipLocaleGen:     true,
+		SetTimezone: func(_ context.Context, tz string) error {
+			appliedTZ = tz
+			return nil
+		},
 	}
 	prof := ComputeProfile(GeoInfo{IP: "203.0.113.1", CountryCode: "DE", Timezone: "Europe/Berlin"}, config.PolicyEnUSExitLocale)
 	if err := applier.Apply(context.Background(), prof); err != nil {
 		t.Fatalf("Apply failed: %v", err)
+	}
+	if appliedTZ != "Europe/Berlin" {
+		t.Fatalf("expected timezone Europe/Berlin, got %q", appliedTZ)
 	}
 	defBytes, err := os.ReadFile(applier.DefaultLocalePath)
 	if err != nil {
