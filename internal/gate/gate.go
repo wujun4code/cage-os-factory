@@ -121,6 +121,9 @@ type Engine struct {
 	deps   Dependencies
 	status Status
 	lastGW string
+	// verifiedGW is the gateway that passed the last upstream probe. A different default gateway is a
+	// different network and must be verified with the gate closed.
+	verifiedGW string
 }
 
 func NewEngine(cfg config.Config, deps Dependencies) *Engine {
@@ -183,6 +186,8 @@ func (e *Engine) CloseGate(ctx context.Context, reason string) error {
 }
 
 func (e *Engine) closeGateLocked(ctx context.Context, reason string) error {
+	// Locking must succeed even when the triggering request was cancelled or timed out.
+	ctx = context.WithoutCancel(ctx)
 	e.stopLocalStackLocked()
 	err := e.deps.Firewall.Apply(ctx, e.fwOpts(firewall.StateClosed, ""))
 	e.status.GateState = GateClosed
@@ -220,7 +225,32 @@ func (e *Engine) fwOpts(state firewall.State, gatewayIP string) firewall.Options
 		GatewayIP:      gw,
 		MgmtBlockIP:    mgmtHost,
 		MgmtBlockPorts: mgmtPorts,
+		AllowProbe:     state == firewall.StateUpstream,
 	}
+}
+
+// localStackHealthyLocked reports whether the verified local fallback is currently carrying traffic.
+func (e *Engine) localStackHealthyLocked() bool {
+	return e.status.ActiveBackend == BackendLocal && e.deps.Mihomo.Running() && e.deps.DoH.Running()
+}
+
+// probeStateLocked picks the firewall state to hold while the upstream is being tested. Agent traffic
+// only keeps flowing on a path that is already verified; otherwise the gate stays closed, so an
+// unverified router never carries it.
+func (e *Engine) probeStateLocked(gw string) firewall.State {
+	if e.localStackHealthyLocked() {
+		return firewall.StateLocal
+	}
+	lease := e.status.LeaseExpiresAt
+	if e.status.ActiveBackend == BackendUpstream && e.verifiedGW == gw && lease != nil && lease.After(e.deps.Clock()) {
+		return firewall.StateUpstream
+	}
+	return firewall.StateClosed
+}
+
+func (e *Engine) probeUpstreamLocked(ctx context.Context) probe.Result {
+	return probe.RunUpstreamBehaviorProbeWithPorts(ctx, e.deps.ProbeEnv, e.cfg.MgmtProbeTarget,
+		e.cfg.EffectiveMgmtProbePorts(), e.cfg.DisallowedExitCCs, e.cfg.DomesticProbeURLs)
 }
 
 func (e *Engine) currentGateway() string {
@@ -280,7 +310,10 @@ func (e *Engine) Reconcile(ctx context.Context) (Status, error) {
 		} else {
 			upstreamErr := err
 			// Upstream unavailable or failed behavioral checks -> immediately lock and fail over to local Cage fallback!
-			_ = e.closeGateLocked(ctx, "upstream unavailable, switching to local fallback: "+upstreamErr.Error())
+			// A local fallback that is already running and never left its locked firewall state is simply renewed.
+			if !e.localStackHealthyLocked() {
+				_ = e.closeGateLocked(ctx, "upstream unavailable, switching to local fallback: "+upstreamErr.Error())
+			}
 			if localErr := e.activateLocalLocked(ctx); localErr != nil {
 				combined := fmt.Sprintf("auto failover failed (upstream: %v; local fallback: %v)", upstreamErr, localErr)
 				_ = e.closeGateLocked(ctx, combined)
@@ -296,25 +329,34 @@ func (e *Engine) Reconcile(ctx context.Context) (Status, error) {
 }
 
 func (e *Engine) activateUpstreamLocked(ctx context.Context) error {
-	// Ensure local Mihomo and local DoH are completely stopped (zero double-Mihomo!).
-	e.stopLocalStackLocked()
-
 	gw, err := e.deps.ProbeEnv.DefaultGateway()
 	if err != nil || gw == "" {
 		return fmt.Errorf("upstream gateway missing: %w", err)
 	}
 	e.lastGW = gw
 
-	// Apply upstream nftables policy so probe runs through gateway without leaking IPv6/QUIC/mgmt 7777.
+	// Test the router with marked probe sockets only. The upstream policy, which lets agent TCP out
+	// through the router, is applied after the router has proven it is in Cage mode.
+	probeOpts := e.fwOpts(e.probeStateLocked(gw), gw)
+	probeOpts.AllowProbe = true
+	if err := e.deps.Firewall.Apply(ctx, probeOpts); err != nil {
+		return fmt.Errorf("apply probe firewall: %w", err)
+	}
+	pr := e.probeUpstreamLocked(ctx)
+	if !pr.UpstreamHealthy {
+		return fmt.Errorf("upstream behavioral probe failed: %s", strings.Join(pr.FailureReasons, "; "))
+	}
+	if pr.GatewayIP != gw {
+		return fmt.Errorf("default gateway changed from %s to %s during probe", gw, pr.GatewayIP)
+	}
+
+	// Ensure local Mihomo and local DoH are completely stopped (zero double-Mihomo!).
+	e.stopLocalStackLocked()
 	if err := e.deps.Firewall.Apply(ctx, e.fwOpts(firewall.StateUpstream, gw)); err != nil {
 		return fmt.Errorf("apply upstream firewall: %w", err)
 	}
 	_ = e.deps.ResolvConf.RestoreUpstream(gw)
-
-	pr := probe.RunUpstreamBehaviorProbeWithPorts(ctx, e.deps.ProbeEnv, e.cfg.MgmtProbeTarget, e.cfg.EffectiveMgmtProbePorts(), e.cfg.DisallowedExitCCs)
-	if !pr.UpstreamHealthy {
-		return fmt.Errorf("upstream behavioral probe failed: %s", strings.Join(pr.FailureReasons, "; "))
-	}
+	e.verifiedGW = gw
 
 	prof := identity.ComputeProfile(pr.ExitGeo, e.cfg.IdentityPolicy)
 	if err := e.deps.IdentityApp.Apply(ctx, prof); err != nil {
@@ -357,10 +399,7 @@ func (e *Engine) activateLocalLocked(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("render mihomo config: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(e.cfg.RuntimeMihomoPath), 0700); err != nil {
-		return err
-	}
-	if err := os.WriteFile(e.cfg.RuntimeMihomoPath, mihomoYAML, 0600); err != nil {
+	if err := mihomo.WriteRuntimeConfig(e.cfg.RuntimeMihomoPath, mihomoYAML, e.cfg.ProxyUser); err != nil {
 		return fmt.Errorf("write runtime mihomo config: %w", err)
 	}
 
@@ -442,12 +481,18 @@ func (e *Engine) SyncIdentity(ctx context.Context) (identity.Profile, identity.G
 func (e *Engine) RunCheck(ctx context.Context) CheckReport {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	report := e.buildCheckReportLocked(ctx, e.status.ActiveBackend, nil, e.status.ExitGeo, e.status.Identity)
+	var pr *probe.Result
+	if e.status.ActiveBackend == BackendUpstream {
+		res := e.probeUpstreamLocked(ctx)
+		pr = &res
+	}
+	report := e.buildCheckReportLocked(ctx, e.status.ActiveBackend, pr, e.status.ExitGeo, e.status.Identity)
 	e.status.LastReport = &report
 	e.persistStateLocked()
 	return report
 }
 
+// buildCheckReportLocked requires pr, the upstream probe result, when backend is BackendUpstream.
 func (e *Engine) buildCheckReportLocked(ctx context.Context, backend ActiveBackend, pr *probe.Result, geo *identity.GeoInfo, prof *identity.Profile) CheckReport {
 	now := e.deps.Clock()
 	checks := make([]CheckItem, 0, 11)
@@ -525,23 +570,14 @@ func (e *Engine) buildCheckReportLocked(ctx context.Context, backend ActiveBacke
 		} else {
 			dnsDetail = "local DoH server not running"
 		}
-	} else if backend == BackendUpstream {
-		if pr != nil {
-			dnsPass = pr.DNSWorks
-		} else {
-			addrs, err := e.deps.ProbeEnv.ResolveExternalDNS(ctx, "api.github.com")
-			dnsPass = err == nil && len(addrs) > 0
-		}
-		if dnsPass {
-			gw := e.lastGW
-			if pr != nil && pr.GatewayIP != "" {
-				gw = pr.GatewayIP
-			}
-			if gw == "" {
-				gw = e.currentGateway()
-			}
-			dnsDetail = fmt.Sprintf("upstream gateway (%s) port-53 DNS verified", gw)
-		} else {
+	} else if backend == BackendUpstream && pr != nil {
+		dnsPass = pr.DNSWorks && !pr.FakeIPDetected
+		switch {
+		case dnsPass:
+			dnsDetail = fmt.Sprintf("upstream gateway (%s) port-53 DNS verified, no fake-ip", pr.GatewayIP)
+		case pr.FakeIPDetected:
+			dnsDetail = "upstream gateway DNS returned fake-ip (router is not in Cage mode)"
+		default:
 			dnsDetail = "upstream gateway DNS resolution failed"
 		}
 	}
@@ -570,6 +606,13 @@ func (e *Engine) buildCheckReportLocked(ctx context.Context, backend ActiveBacke
 	noDirectDetail := "exit IP matches non-direct policy (zero DIRECT fallback)"
 	if !noDirectPass {
 		noDirectDetail = "exit IP missing or matches disallowed direct region"
+	} else if backend == BackendUpstream {
+		noDirectPass = pr != nil && pr.DomesticExitConsistent
+		if noDirectPass {
+			noDirectDetail = "domestic and foreign sites see the same non-direct exit"
+		} else {
+			noDirectDetail = "domestic sites do not leave through the verified exit"
+		}
 	}
 	checks = append(checks, CheckItem{
 		ID:      "no_direct_leak",

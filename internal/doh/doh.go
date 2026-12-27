@@ -87,7 +87,9 @@ func (s *Server) Start(ctx context.Context) error {
 		return fmt.Errorf("listen tcp %s: %w", s.ListenAddr, err)
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	// The server outlives the caller: a control-socket request ("cage-net mode local") starts it with a
+	// context that is cancelled as soon as the request returns. Only Stop ends the server.
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	s.udpConn = udpConn
 	s.tcpLn = tcpLn
 	s.cancel = cancel

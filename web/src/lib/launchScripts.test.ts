@@ -57,6 +57,16 @@ describe('launchScripts — Hyper-V Start-CageVM-HyperV.ps1', () => {
     expect(ps1).not.toMatch(/\s\|\|\s/);
   });
 
+  it('prints the full VM address when Hyper-V reports a single IPv4', () => {
+    const ps1 = generateHyperVPowerShell({ vmName: 'agent-ubuntu-01', username: 'agent', arch: 'amd64' });
+
+    // PowerShell 5.1 unwraps a one-item pipeline to a string, whose [0] is just the first character
+    const assignment = ps1.split('\r\n').find((l) => l.trimStart().startsWith('$ips ='));
+    expect(assignment).toMatch(/\$ips = @\(\(Get-VMNetworkAdapter .*\)$/);
+    expect(ps1).toContain('if ($ips.Count -gt 0) {');
+    expect(ps1).not.toContain('if ($ips) {');
+  });
+
   it('generates valid .bat, .vmx, mac script, and autounattend.xml', () => {
     const bat = generateHyperVBat();
     expect(bat).toContain('Start-CageVM-HyperV.ps1');

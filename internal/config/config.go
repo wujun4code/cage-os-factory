@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -42,6 +43,12 @@ const (
 	DefaultMgmtProbeTarget   = "auto"
 )
 
+// DefaultDomesticProbeURLs returns mainland-China "what is my IP" pages. An ordinary split-routing
+// router sends these DIRECT, so their view of our exit IP exposes a router without Cage mode.
+func DefaultDomesticProbeURLs() []string {
+	return []string{"https://myip.ipip.net", "https://www.cip.cc"}
+}
+
 // DefaultMgmtProbePorts returns the default router management ports that must be unreachable from the Cage VM.
 func DefaultMgmtProbePorts() []int {
 	return []int{7777, 22, 80}
@@ -63,6 +70,7 @@ type Config struct {
 	LeaseSeconds       int            `yaml:"lease_seconds" json:"lease_seconds"`
 	MgmtProbeTarget    string         `yaml:"mgmt_probe_target" json:"mgmt_probe_target"`
 	MgmtProbePorts     []int          `yaml:"mgmt_probe_ports,omitempty" json:"mgmt_probe_ports,omitempty"`
+	DomesticProbeURLs  []string       `yaml:"domestic_probe_urls,omitempty" json:"domestic_probe_urls,omitempty"`
 	DisallowedExitCCs  []string       `yaml:"disallowed_exit_countries" json:"disallowed_exit_countries"`
 	AllowSSHInbound    bool           `yaml:"allow_ssh_inbound" json:"allow_ssh_inbound"`
 	SSHPort            int            `yaml:"ssh_port" json:"ssh_port"`
@@ -88,6 +96,7 @@ func DefaultConfig() Config {
 		LeaseSeconds:      int(DefaultLeaseDuration.Seconds()),
 		MgmtProbeTarget:   DefaultMgmtProbeTarget,
 		MgmtProbePorts:    DefaultMgmtProbePorts(),
+		DomesticProbeURLs: DefaultDomesticProbeURLs(),
 		DisallowedExitCCs: []string{"CN"},
 		AllowSSHInbound:   true,
 		SSHPort:           22,
@@ -162,6 +171,9 @@ func (c *Config) ApplyDefaults() {
 	}
 	if len(c.MgmtProbePorts) == 0 {
 		c.MgmtProbePorts = DefaultMgmtProbePorts()
+	}
+	if len(c.DomesticProbeURLs) == 0 {
+		c.DomesticProbeURLs = DefaultDomesticProbeURLs()
 	}
 	if c.SSHPort == 0 {
 		c.SSHPort = def.SSHPort
@@ -357,6 +369,11 @@ func RenderMihomoConfig(cfg Config, proxies []map[string]any) ([]byte, error) {
 		names = append(names, fmt.Sprint(p["name"]))
 	}
 
+	dohEndpoints := cfg.DoHEndpoints
+	if len(dohEndpoints) == 0 {
+		dohEndpoints = DefaultConfig().DoHEndpoints
+	}
+
 	doc := map[string]any{
 		"mixed-port":          cfg.MixedPort,
 		"redir-port":          cfg.RedirPort,
@@ -366,8 +383,16 @@ func RenderMihomoConfig(cfg Config, proxies []map[string]any) ([]byte, error) {
 		"log-level":           "warning",
 		"ipv6":                false,
 		"external-controller": "",
+		// Internal resolver only (no "listen"): it bootstraps proxy server hostnames. The system resolver
+		// is cage-netd's DoH forwarder, which itself needs this proxy, so using it would deadlock.
 		"dns": map[string]any{
-			"enable": false,
+			"enable":                  true,
+			"ipv6":                    false,
+			"use-hosts":               false,
+			"use-system-hosts":        false,
+			"default-nameserver":      bootstrapNameservers(dohEndpoints),
+			"nameserver":              dohEndpoints,
+			"proxy-server-nameserver": dohEndpoints,
 		},
 		"proxies": proxies,
 		"proxy-groups": []map[string]any{
@@ -392,6 +417,21 @@ func RenderMihomoConfig(cfg Config, proxies []map[string]any) ([]byte, error) {
 	}
 
 	return yaml.Marshal(doc)
+}
+
+// bootstrapNameservers keeps only IP-literal DoH endpoints, which need no lookup of their own. Without an
+// explicit list Mihomo falls back to its built-in plaintext resolvers.
+func bootstrapNameservers(endpoints []string) []string {
+	var out []string
+	for _, ep := range endpoints {
+		if u, err := url.Parse(ep); err == nil && net.ParseIP(u.Hostname()) != nil {
+			out = append(out, ep)
+		}
+	}
+	if len(out) == 0 {
+		return DefaultConfig().DoHEndpoints
+	}
+	return out
 }
 
 // ExtractProxyServers returns unique server hosts and ports from parsed fallback proxies.

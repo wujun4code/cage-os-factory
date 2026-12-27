@@ -29,7 +29,16 @@ type Options struct {
 	MgmtBlockPort  int
 	MgmtBlockPorts []int
 	AllowDNSServer string
+	// AllowProbe lets cage-netd's own marked probe sockets (root + ProbeMark) reach the upstream
+	// router, so the behavioral probe tests the router instead of this VM's own drop rules.
+	AllowProbe bool
 }
+
+// ProbeMark is the SO_MARK carried only by cage-netd upstream probe sockets. Setting it requires
+// CAP_NET_ADMIN, and the matching rules additionally require UID 0.
+const ProbeMark = 0x1c0
+
+const privateRanges = "{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }"
 
 // Executor runs nft commands; mocked in unit tests.
 type Executor interface {
@@ -117,6 +126,7 @@ func BuildRuleset(opts Options) string {
 		b.WriteString("    meta nfproto ipv6 drop\n")
 		b.WriteString("    udp dport 443 drop\n")
 		b.WriteString("    ip protocol icmp drop\n")
+		writeProbeAllowRules(&b, opts, mgmtBlockIP, mgmtPorts)
 		b.WriteString("  }\n")
 
 	case StateLocal:
@@ -127,6 +137,9 @@ func BuildRuleset(opts Options) string {
 		b.WriteString("  chain output {\n")
 		b.WriteString("    type filter hook output priority 0; policy drop;\n")
 		b.WriteString("    oifname \"lo\" accept\n")
+		// nat_output rewrites the destination to 127.0.0.1, but within the same output hook oifname
+		// still names the original NIC, so redirected connections must be matched by address.
+		b.WriteString("    ip daddr 127.0.0.0/8 accept\n")
 		b.WriteString("    udp sport 68 udp dport 67 accept\n")
 		if opts.AllowSSH {
 			b.WriteString(fmt.Sprintf("    tcp sport %d ct state established,related accept\n", opts.SSHPort))
@@ -135,6 +148,7 @@ func BuildRuleset(opts Options) string {
 		b.WriteString("    meta nfproto ipv6 drop\n")
 		b.WriteString("    ip protocol icmp drop\n")
 		b.WriteString("    udp dport 443 drop\n")
+		writeProbeAllowRules(&b, opts, mgmtBlockIP, mgmtPorts)
 		writeMgmtDropRules(&b, opts.GatewayIP, mgmtBlockIP, mgmtPorts)
 		b.WriteString("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n")
 		// Permit ONLY the local Mihomo process (running as cage-proxy) to reach remote proxy servers.
@@ -147,6 +161,9 @@ func BuildRuleset(opts Options) string {
 		b.WriteString("  chain nat_output {\n")
 		b.WriteString("    type nat hook output priority -100; policy accept;\n")
 		b.WriteString("    oifname \"lo\" return\n")
+		if opts.AllowProbe {
+			b.WriteString(fmt.Sprintf("    meta skuid 0 meta mark %#x return\n", ProbeMark))
+		}
 		b.WriteString(fmt.Sprintf("    meta skuid \"%s\" return\n", opts.ProxyUser))
 		b.WriteString("    ip daddr { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return\n")
 		b.WriteString(fmt.Sprintf("    meta l4proto tcp redirect to :%d\n", opts.RedirPort))
@@ -168,6 +185,7 @@ func BuildRuleset(opts Options) string {
 		b.WriteString("    meta nfproto ipv6 drop\n")
 		b.WriteString("    udp dport 443 drop\n")
 		b.WriteString("    ip protocol icmp drop\n")
+		writeProbeAllowRules(&b, opts, mgmtBlockIP, mgmtPorts)
 		writeMgmtDropRules(&b, opts.GatewayIP, mgmtBlockIP, mgmtPorts)
 		// Allow DNS strictly to the detected upstream gateway / configured DHCP DNS server on port 53.
 		if opts.GatewayIP != "" {
@@ -218,18 +236,41 @@ func normalizePorts(ports []int, legacyPort int) []int {
 	return out
 }
 
+func portSetExpr(ports []int) string {
+	if len(ports) == 1 {
+		return strconv.Itoa(ports[0])
+	}
+	parts := make([]string, len(ports))
+	for i, p := range ports {
+		parts[i] = strconv.Itoa(p)
+	}
+	return "{ " + strings.Join(parts, ", ") + " }"
+}
+
+// writeProbeAllowRules admits only root-owned sockets carrying ProbeMark, and only to what the
+// upstream probe needs: router management ports, router DNS, and public HTTP(S) exit checks.
+func writeProbeAllowRules(b *strings.Builder, opts Options, mgmtBlockIP string, mgmtPorts []int) {
+	if !opts.AllowProbe {
+		return
+	}
+	match := fmt.Sprintf("    meta skuid 0 meta mark %#x", ProbeMark)
+	gw := strings.TrimSpace(opts.GatewayIP)
+	if gw != "" {
+		b.WriteString(fmt.Sprintf("%s ip daddr %s tcp dport %s accept\n", match, gw, portSetExpr(mgmtPorts)))
+		b.WriteString(fmt.Sprintf("%s ip daddr %s udp dport 53 accept\n", match, gw))
+		b.WriteString(fmt.Sprintf("%s ip daddr %s tcp dport 53 accept\n", match, gw))
+	}
+	if mgmtBlockIP != "" && mgmtBlockIP != gw {
+		b.WriteString(fmt.Sprintf("%s ip daddr %s tcp dport %s accept\n", match, mgmtBlockIP, portSetExpr(mgmtPorts)))
+	}
+	b.WriteString(fmt.Sprintf("%s ip daddr != %s tcp dport { 80, 443 } accept\n", match, privateRanges))
+}
+
 func writeMgmtDropRules(b *strings.Builder, gatewayIP, mgmtBlockIP string, ports []int) {
 	if len(ports) == 0 {
 		return
 	}
-	portExpr := strconv.Itoa(ports[0])
-	if len(ports) > 1 {
-		parts := make([]string, len(ports))
-		for i, p := range ports {
-			parts[i] = strconv.Itoa(p)
-		}
-		portExpr = "{ " + strings.Join(parts, ", ") + " }"
-	}
+	portExpr := portSetExpr(ports)
 	emitted := make(map[string]struct{})
 	emit := func(ip string) {
 		ip = strings.TrimSpace(ip)
