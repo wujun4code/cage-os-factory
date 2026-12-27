@@ -38,6 +38,10 @@ type Options struct {
 // CAP_NET_ADMIN, and the matching rules additionally require UID 0.
 const ProbeMark = 0x1c0
 
+// proxyConnMark (conntrack mark) tags connections opened by the local Mihomo user. Sockets lose their
+// owner once closed, so their last packets are recognised by this mark instead of by UID.
+const proxyConnMark = 0x1c2
+
 const privateRanges = "{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }"
 
 // Executor runs nft commands; mocked in unit tests.
@@ -152,9 +156,10 @@ func BuildRuleset(opts Options) string {
 		writeMgmtDropRules(&b, opts.GatewayIP, mgmtBlockIP, mgmtPorts)
 		b.WriteString("    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } drop\n")
 		// Permit ONLY the local Mihomo process (running as cage-proxy) to reach remote proxy servers.
-		b.WriteString(fmt.Sprintf("    meta skuid \"%s\" accept\n", opts.ProxyUser))
-		// Allow root/agent TCP connections that are redirected into loopback Mihomo redir-port.
-		b.WriteString("    ct state established,related accept\n")
+		b.WriteString(fmt.Sprintf("    meta skuid \"%s\" ct mark set %#x accept\n", opts.ProxyUser, proxyConnMark))
+		// Established connections pass only if Mihomo opened them. NAT applies to new connections alone, so
+		// a connection the agent opened in upstream mode would otherwise keep going straight to the router.
+		b.WriteString(fmt.Sprintf("    ct state established,related ct mark %#x accept\n", proxyConnMark))
 		b.WriteString("  }\n\n")
 
 		// NAT output redirect for non-proxy-user public TCP traffic -> local Mihomo redir-port

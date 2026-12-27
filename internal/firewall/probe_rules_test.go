@@ -36,3 +36,14 @@ func TestBuildRuleset_LocalAcceptsTrafficRedirectedToMihomo(t *testing.T) {
 		t.Errorf("connections redirected to 127.0.0.1 would hit policy drop:\n%s", rules)
 	}
 }
+
+func TestBuildRuleset_LocalCutsConnectionsOpenedInUpstreamMode(t *testing.T) {
+	rules := BuildRuleset(Options{State: StateLocal, AllowSSH: true})
+	output := rules[strings.Index(rules, "chain output"):strings.Index(rules, "chain nat_output")]
+	if strings.Contains(output, "    ct state established,related accept") {
+		t.Errorf("old agent connections would bypass Mihomo and use the router directly:\n%s", output)
+	}
+	if !strings.Contains(output, "    ct state established,related ct mark 0x1c2 accept\n") {
+		t.Errorf("Mihomo's closing connections need their mark rule:\n%s", output)
+	}
+}
