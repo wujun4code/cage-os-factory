@@ -102,7 +102,8 @@ fi
 # Python + uv
 if has_tool "python-uv"; then
   echo "=== [cage-build] Installing Astral uv ==="
-  UV_UNMANAGED_INSTALL="/usr/local/bin" curl -LsSf https://astral.sh/uv/install.sh | sh
+  # The variable must be set for the installer shell, not for curl; otherwise uv lands in /root/.local/bin.
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="/usr/local/bin" sh
   chmod 0755 /usr/local/bin/uv /usr/local/bin/uvx 2>/dev/null || true
 fi
 
@@ -179,6 +180,11 @@ systemctl enable cage-boot-lock.service
 systemctl enable cage-seed.service
 systemctl enable cage-netd.service
 systemctl enable ssh.service || systemctl enable sshd.service || true
+
+# Fail the build if a requested tool is not visible to the unprivileged agent user
+if has_tool "python-uv"; then
+  test -x /usr/local/bin/uv
+fi
 
 # Clean up image for minimal size and clean first-boot state
 apt-get autoremove -y

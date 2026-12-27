@@ -100,3 +100,33 @@ func TestServer_ForwardAndFailoverUDPAndTCP(t *testing.T) {
 		t.Fatalf("unexpected tcp dns reply: %x", rbuf)
 	}
 }
+
+func TestServer_KeepsForwardingAfterStartContextIsCancelled(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_, _ = w.Write(body)
+	}))
+	defer upstream.Close()
+	srv, err := NewServer("127.0.0.1:0", []string{upstream.URL}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "cage-net mode local" starts the server from an HTTP request whose context ends with the reply.
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := srv.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	cancel()
+
+	conn, err := net.Dial("udp", srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = conn.Write(make([]byte, 20))
+	if n, err := conn.Read(make([]byte, 64)); err != nil || n != 20 {
+		t.Fatalf("no answer after the start context was cancelled: n=%d err=%v", n, err)
+	}
+}
