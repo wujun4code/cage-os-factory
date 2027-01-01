@@ -37,6 +37,11 @@ on:
         required: false
         default: false
         type: boolean
+      also_build_qcow2:
+        description: "Also build & publish companion .qcow2 (Linux KVM/QEMU full SMBIOS spoofing) alongside vhdx/vmdk"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -52,6 +57,7 @@ jobs:
       OS_NAME: ${{ inputs.os || 'ubuntu-24.04-server' }}
       ARCH: ${{ inputs.arch || 'amd64' }}
       FORMAT: ${{ inputs.format || 'vhdx' }}
+      ALSO_BUILD_QCOW2: ${{ inputs.also_build_qcow2 || false }}
       TOOLS_CSV: ${{ inputs.tools || 'claude-code,codex,antigravity,git,gh,node,python-uv,tmux,ripgrep' }}
       FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
       RELEASE_TAG: ${{ inputs.os || 'ubuntu-24.04-server' }}-${{ inputs.arch || 'amd64' }}-${{ inputs.format || 'vhdx' }}-latest
@@ -117,6 +123,9 @@ jobs:
           chmod +x image/scripts/build-ubuntu-image.sh image/scripts/customize-root.sh image/scripts/apply-seed.sh image/scripts/cage-mount-host.sh
           sudo -E env "PATH=$PATH" ./image/scripts/build-ubuntu-image.sh
           sudo chown -R "$(id -u):$(id -g)" dist-image
+          if [[ -d dist-image-qcow2 ]]; then
+            sudo chown -R "$(id -u):$(id -g)" dist-image-qcow2
+          fi
 
       - name: Publish base image to GitHub Releases
         if: steps.cache_check.outputs.hit != 'true'
@@ -127,12 +136,19 @@ jobs:
           ASSET_SHA="$(jq -r '.sha256' dist-image/release-manifest.json)"
           BUILT_AT="$(jq -r '.built_at' dist-image/release-manifest.json)"
 
+          FORMAT_DESC="Hyper-V Gen 2 UEFI compatible, Secure Boot Off"
+          if [[ "${FORMAT}" == "qcow2" ]]; then
+            FORMAT_DESC="Linux KVM/QEMU (OVMF UEFI + full SMBIOS Type 1/2/3 spoofing) & macOS UTM/Tart compatible"
+          elif [[ "${FORMAT}" == "vmdk" ]]; then
+            FORMAT_DESC="VMware Workstation / Fusion UEFI compatible"
+          fi
+
           printf '%s\n' \
             "## Cage OS Factory — Prebuilt Base Image (Zero Secrets)" \
             "" \
             "- **OS**: \`${OS_NAME}\`" \
             "- **Arch**: \`${ARCH}\`" \
-            "- **Format**: \`${FORMAT}\` (Hyper-V Gen 2 UEFI compatible, Secure Boot Off)" \
+            "- **Format**: \`${FORMAT}\` (${FORMAT_DESC})" \
             "- **Preinstalled AI Vibe Coding Tools**: \`${TOOLS_CSV}\`" \
             "- **Asset**: \`${ASSET_NAME}\`" \
             "- **SHA256**: \`${ASSET_SHA}\`" \
@@ -153,3 +169,37 @@ jobs:
             "dist-image/release-manifest.json" \
             --title "Cage Base Image: ${OS_NAME} (${ARCH} / ${FORMAT})" \
             --notes-file /tmp/release-notes.md
+
+          if [[ "${ALSO_BUILD_QCOW2}" == "true" && "${FORMAT}" != "qcow2" && -d dist-image-qcow2 ]]; then
+            QCOW2_TAG="${OS_NAME}-${ARCH}-qcow2-latest"
+            QCOW2_ASSET="$(jq -r '.asset_name' dist-image-qcow2/release-manifest.json)"
+            QCOW2_SHA="$(jq -r '.sha256' dist-image-qcow2/release-manifest.json)"
+            QCOW2_BUILT_AT="$(jq -r '.built_at' dist-image-qcow2/release-manifest.json)"
+
+            printf '%s\n' \
+              "## Cage OS Factory — Prebuilt Base Image (Zero Secrets)" \
+              "" \
+              "- **OS**: \`${OS_NAME}\`" \
+              "- **Arch**: \`${ARCH}\`" \
+              "- **Format**: \`qcow2\` (Linux KVM/QEMU OVMF UEFI + full SMBIOS Type 1/2/3 spoofing & macOS UTM/Tart compatible)" \
+              "- **Preinstalled AI Vibe Coding Tools**: \`${TOOLS_CSV}\`" \
+              "- **Asset**: \`${QCOW2_ASSET}\`" \
+              "- **SHA256**: \`${QCOW2_SHA}\`" \
+              "- **Built At**: \`${QCOW2_BUILT_AT}\`" \
+              "" \
+              "> This image contains **zero** user credentials, proxy configs, or SSH keys." \
+              "> Generate your local \`cage-seed.iso\` (CIDATA) and one-click launcher directly in your browser at:" \
+              "> https://wujun4code.github.io/cage-os-factory/" \
+              > /tmp/release-notes-qcow2.md
+
+            if gh release view "${QCOW2_TAG}" >/dev/null 2>&1; then
+              gh release delete "${QCOW2_TAG}" --yes --cleanup-tag
+            fi
+
+            gh release create "${QCOW2_TAG}" \
+              "dist-image-qcow2/${QCOW2_ASSET}" \
+              "dist-image-qcow2/SHA256SUMS.txt" \
+              "dist-image-qcow2/release-manifest.json" \
+              --title "Cage Base Image: ${OS_NAME} (${ARCH} / qcow2)" \
+              --notes-file /tmp/release-notes-qcow2.md
+          fi

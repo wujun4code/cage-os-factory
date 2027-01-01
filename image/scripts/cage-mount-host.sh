@@ -11,7 +11,8 @@ cage-mount-host — Mount host shared project folder into /mnt/host-project
 Usage:
   cage-mount-host cifs //HOST_IP/ShareName [username]   # Hyper-V / Windows SMB share
   cage-mount-host vmware [share_name]                   # VMware Shared Folders (hgfs)
-  cage-mount-host virtiofs [tag]                        # Mac UTM / Tart VirtioFS (default tag: share)
+  cage-mount-host virtiofs [tag]                        # Mac UTM / Tart / Linux KVM VirtioFS (default tag: host-project)
+  cage-mount-host 9p [tag]                              # Linux KVM/QEMU virtio-9p share (default tag: host-project)
 EOF
 }
 
@@ -45,9 +46,14 @@ case "$KIND" in
     echo "Mounted VMware shared folder at $MOUNT_POINT"
     ;;
   virtiofs|utm|tart)
-    TAG="${1:-share}"
+    TAG="${1:-host-project}"
     sudo mount -t virtiofs "$TAG" "$MOUNT_POINT"
     echo "Mounted VirtioFS tag '$TAG' at $MOUNT_POINT"
+    ;;
+  9p|kvm|qemu)
+    TAG="${1:-host-project}"
+    sudo mount -t 9p -o trans=virtio,version=9p2000.L,msize=104857600 "$TAG" "$MOUNT_POINT"
+    echo "Mounted KVM 9p share tag '$TAG' at $MOUNT_POINT"
     ;;
   *)
     usage

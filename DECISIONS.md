@@ -102,7 +102,33 @@
 
 ---
 
-## 10. 跨平台干净镜像导出与多格式转换器（`cage-export`）
+## 10. 一键换机与硬件指纹重置（Linux KVM/QEMU 满血伪装 vs Windows Hyper-V）
+
+- **决策**：
+  1. **Go 侧统一硬件指纹库（`internal/fingerprint`）与安全换机命令（`cage-net fingerprint` / `cage-net reset-identity`）**：
+     - 内置 8 款真实消费级桌面主板 SMBIOS Type 1 / Type 2 / Type 3 模板（ASUS / MSI / Gigabyte / ASRock）、14 组消费级主板/独立网卡 OUI（Intel / ASUSTek / MSI / Gigabyte / ASRock / Realtek，单播且严格排除 Hyper-V `00:15:5d`、QEMU `52:54:00`、VMware、VirtualBox 等虚拟化 OUI）、真实风格主机名（如 `b850ilt-xxxxxx`）、重装随机用户名（如 `kai32`、`casey28`）以及音频/显示设备预设（如 `Steinberg UR22C · 2880x1800`）。
+     - 通过 `ValidateProfile` 与 `DetectHypervisorLeaks` 在生成与巡检期硬性保证零 `QEMU` / `KVM` / `Hyper-V` / `Microsoft` / `VMware` / `VirtualBox` / `Virtual` 字符串残留；对 QEMU `-smbios` 参数中的逗号执行双逗号转义（`,,`）以防参数截断。
+     - `cage-net reset-identity` 在系统内安全轮换 `/etc/machine-id`、`/var/lib/dbus/machine-id`、`/etc/hostname`、`/etc/hosts`、SSH 主机密钥及按需清理可选应用登录态（`--clean-claude` / `--clean-browser` / `--clean-caches`），并通过 `ProtectedPaths` / `IsProtectedPath` 硬性保护 `/etc/cage-net/fallback.yaml`、`/etc/cage-net/config.yaml`、`~/workspace`、`/mnt/host-project` 与 `~/.ssh/authorized_keys`，绝不误删。
+  2. **双模式换机工作流（`fast` 快速原地重置 vs `fresh` 彻底模板重建）**：
+     - **快速换机（`fast`，约 10–30 秒）**：保留系统盘、已装 AI/开发工具与原 Linux 用户名，仅轮换宿主机侧硬件指纹 + Guest 内 `machine-id`/主机名/SSH 主机密钥与可选应用缓存。
+     - **彻底换新机（`fresh`）**：基于本地缓存的干净底座镜像（`.qcow2` / `.vhdx`）重建零残留系统盘，同时轮换 Linux 用户名、家目录与全部硬件/系统指纹，并复用保留了代理节点与 SSH 公钥的 `cage-seed.iso`（通过扩展 `apply-seed.sh` 直接落盘种子盘中的 `hostname` 与 `machine_id`）。
+  3. **Linux KVM/QEMU 与 Windows Hyper-V 能力透明对比**：
+     - Hyper-V 平台固件不支持覆写 SMBIOS 厂商与产品名（始终暴露 `Microsoft Corporation` / `Virtual Machine`），因此在 Web UI 与 `Reset-CageVM-HyperV.ps1` 中诚实披露此平台边界，并推荐需要 100% 主板 SMBIOS 伪装的场景使用 Linux KVM/QEMU（`Start-CageVM-KVM.sh` / `Rotate-CageVM-KVM.sh` + `.qcow2`）。
+
+| 硬件 / 系统指纹维度 | Linux KVM / QEMU (`.qcow2`) | Windows Hyper-V (`.vhdx`) |
+| --- | --- | --- |
+| **SMBIOS Type 1/2/3（厂商/主板型号/序列号）** | ✅ 100% 完整伪装（ASUS/MSI/Gigabyte/ASRock，零虚拟化字样） | ❌ 受限于 Hyper-V 固件，固定为 `Microsoft Corporation` / `Virtual Machine` |
+| **系统 UUID / BIOSGUID** | ✅ `-uuid` + SMBIOS Type 1 UUID 同步轮换 | ✅ 通过 WMI `Msvm_VirtualSystemSettingData.BIOSGUID` 轮换 |
+| **网卡 MAC 地址（消费级 OUI）** | ✅ `virtio-net-pci` + 桥接 / `macvtap` 直连局域网（适配 ClashForge 1:1） | ✅ `Set-VMNetworkAdapter -StaticMacAddress` 替换默认 `00:15:5D`（适配 ClashForge 1:1） |
+| **KVM / CPUID 隐蔽性** | ✅ `-cpu host,kvm=off` 隐藏 KVM 半虚拟化签名 | ⚠️ Hyper-V 宿主机管理层固定暴露 Hypervisor 位 |
+| **音频 / 显示设备配置** | ✅ `ich9-intel-hda` + `virtio-vga,xres=...,yres=...` | ⚠️ 仅基础合成显示（无自定义消费级音频/分辨率透传） |
+| **Guest `machine-id` / 主机名 / SSH 主机密钥** | ✅ `cage-net reset-identity` + `cage-seed.iso` 首启同步 | ✅ `cage-net reset-identity` + `cage-seed.iso` 首启同步 |
+| **宿主机项目目录 / 代理配置 / SSH 公钥保护** | ✅ `virtiofs` / `9p` 持久挂载 + 路径白名单硬保护 | ✅ SMB 共享 + 路径白名单硬保护 |
+| **脚本兼容性** | 标准 Bash（`bash -n` 零错误） | Windows PowerShell 5.1（UTF-8 BOM + CRLF + `@(...)` 数组包装，AST 0 错误） |
+
+---
+
+## 11. 跨平台干净镜像导出与多格式转换器（`cage-export`）
 
 - **决策**：新增独立模块化 CLI `cmd/cage-export` + `internal/exporter/` + `scripts/export/cage-export-clean.sh` + `scripts/export/Dockerfile.exporter`，实现从原版 Claude Cage（Lima v2 + Debian 13、`disk` 或旧版 `diffdisk`+`basedisk`、`age` 加密 `.tar.gz.age` 备份）或任意现有虚拟磁盘一键导出为 6 种跨虚拟化平台镜像（`vhdx` / `vdi` / `ova` / `vmdk` / `qcow2` / `raw`）。
 - **原因与关键工程取舍**：
