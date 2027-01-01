@@ -7,6 +7,7 @@ set -euo pipefail
 OS_NAME="${OS_NAME:-ubuntu-24.04-server}"
 ARCH="${ARCH:-amd64}"
 FORMAT="${FORMAT:-vhdx}"
+ALSO_BUILD_QCOW2="${ALSO_BUILD_QCOW2:-false}"
 TOOLS_CSV="${TOOLS_CSV:-claude-code,codex,antigravity,git,gh,node,python-uv,tmux,ripgrep}"
 DISK_SIZE_GB="${DISK_SIZE_GB:-16}"
 OUT_DIR="${OUT_DIR:-$(pwd)/dist-image}"
@@ -229,9 +230,40 @@ cat <<JSONEOF > "$OUT_DIR/release-manifest.json"
   "sha256": "${ASSET_SHA256}",
   "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "hyperv_generation": 2,
-  "secure_boot": "disabled"
+  "secure_boot": "disabled",
+  "kvm_smbios_ready": true
 }
 JSONEOF
+
+if [[ "${ALSO_BUILD_QCOW2}" == "true" && "${FORMAT}" != "qcow2" ]]; then
+  echo "=== [7b/7] Also converting disk image to companion qcow2 for Linux KVM/QEMU ==="
+  QCOW2_OUT_DIR="${OUT_DIR}-qcow2"
+  mkdir -p "$QCOW2_OUT_DIR"
+  QCOW2_ASSET="${BASE_NAME}.qcow2"
+  qemu-img convert -p -f raw -O qcow2 -c "$RAW_DISK" "$QCOW2_OUT_DIR/${QCOW2_ASSET}"
+  (
+    cd "$QCOW2_OUT_DIR"
+    sha256sum "$QCOW2_ASSET" > SHA256SUMS.txt
+  )
+  QCOW2_SHA256="$(awk '{print $1}' "$QCOW2_OUT_DIR/SHA256SUMS.txt")"
+  QCOW2_SIZE="$(stat -c%s "$QCOW2_OUT_DIR/$QCOW2_ASSET")"
+  cat <<JSONEOF > "$QCOW2_OUT_DIR/release-manifest.json"
+{
+  "os": "${OS_NAME}",
+  "arch": "${ARCH}",
+  "format": "qcow2",
+  "tools": "${TOOLS_CSV}",
+  "tools_hash": "${TOOLS_HASH}",
+  "asset_name": "${QCOW2_ASSET}",
+  "asset_size_bytes": ${QCOW2_SIZE},
+  "sha256": "${QCOW2_SHA256}",
+  "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "hyperv_generation": 2,
+  "secure_boot": "disabled",
+  "kvm_smbios_ready": true
+}
+JSONEOF
+fi
 
 echo "=== Build finished successfully ==="
 ls -lh "$OUT_DIR"

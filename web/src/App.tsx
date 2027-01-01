@@ -7,16 +7,29 @@ import {
   Download,
   ExternalLink,
   FileCode2,
+  Fingerprint,
   Globe,
   HardDrive,
   Lock,
   Play,
   RefreshCw,
+  RotateCcw,
   Server,
   Shield,
   ShieldCheck,
+  Shuffle,
   Terminal,
 } from 'lucide-react';
+import {
+  AUDIO_DISPLAY_PRESETS,
+  detectHypervisorLeaks,
+  generateFingerprint,
+  MOTHERBOARD_PRESETS,
+  validateMacAddress,
+  validateMachineId,
+  validateUuid,
+  type HardwareFingerprint,
+} from './lib/fingerprint';
 import {
   parseAndValidateProxies,
   SAMPLE_PROXY_YAML,
@@ -29,6 +42,9 @@ import {
 import {
   generateHyperVBat,
   generateHyperVPowerShell,
+  generateHyperVResetPowerShell,
+  generateKVMLaunchScript,
+  generateKVMRotateScript,
   generateMacScript,
   generateVMwareVmx,
   generateWindowsUnattendXml,
@@ -101,8 +117,16 @@ export default function App() {
   // Step 3: Network Mode, Exit Identity Sync, SSH & Workspace
   const [networkMode, setNetworkMode] = useState<NetworkMode>('auto');
   const [identityPolicy, setIdentityPolicy] = useState<IdentityPolicy>('en_US_exit_locale');
+  const [fingerprint, setFingerprint] = useState<HardwareFingerprint>(() =>
+    generateFingerprint({ keepUsername: 'agent' }),
+  );
   const [username, setUsername] = useState('agent');
-  const [hostname, setHostname] = useState('agent-ubuntu-01');
+  const [hostname, setHostname] = useState(() => fingerprint.hostname);
+  const [rotationMode, setRotationMode] = useState<'fast' | 'fresh'>('fast');
+  const [cleanClaude, setCleanClaude] = useState(true);
+  const [cleanBrowser, setCleanBrowser] = useState(false);
+  const [cleanCaches, setCleanCaches] = useState(false);
+  const [showCustomFingerprint, setShowCustomFingerprint] = useState(false);
   const [sshPublicKey, setSshPublicKey] = useState('');
   const [fallbackPassword, setFallbackPassword] = useState('');
   const [cpuCount, setCpuCount] = useState(4);
@@ -119,9 +143,91 @@ export default function App() {
   const [buildTriggering, setBuildTriggering] = useState(false);
   const [buildMessage, setBuildMessage] = useState('');
   const [latestRuns, setLatestRuns] = useState<WorkflowRun[]>([]);
-  const [previewTab, setPreviewTab] = useState<'none' | 'user-data' | 'cage-config' | 'launcher'>('none');
+  const [previewTab, setPreviewTab] = useState<
+    'none' | 'user-data' | 'cage-config' | 'launcher' | 'kvm-start' | 'kvm-rotate' | 'hyperv-reset'
+  >('none');
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [seedGenTimeMs, setSeedGenTimeMs] = useState<number | null>(null);
+
+  const effectiveFingerprint = useMemo<HardwareFingerprint>(
+    () => ({
+      ...fingerprint,
+      hostname: hostname.trim() || fingerprint.hostname,
+      username: username.trim() || fingerprint.username,
+      smbios: {
+        ...fingerprint.smbios,
+        system: {
+          ...fingerprint.smbios.system,
+          uuid: fingerprint.uuid,
+        },
+      },
+    }),
+    [fingerprint, hostname, username],
+  );
+
+  const fingerprintLeaks = useMemo(
+    () => detectHypervisorLeaks(effectiveFingerprint),
+    [effectiveFingerprint],
+  );
+  const macValidation = useMemo(
+    () => validateMacAddress(effectiveFingerprint.macAddress),
+    [effectiveFingerprint.macAddress],
+  );
+  const machineIdValid = useMemo(
+    () => validateMachineId(effectiveFingerprint.machineId),
+    [effectiveFingerprint.machineId],
+  );
+  const uuidValid = useMemo(
+    () => validateUuid(effectiveFingerprint.uuid),
+    [effectiveFingerprint.uuid],
+  );
+  const fingerprintValid =
+    fingerprintLeaks.length === 0 && macValidation.valid && machineIdValid && uuidValid;
+
+  const handleRandomizeFingerprint = (modeOverride?: 'fast' | 'fresh') => {
+    const activeMode = modeOverride ?? rotationMode;
+    const next = generateFingerprint({
+      keepUsername: activeMode === 'fast' ? username : undefined,
+    });
+    setFingerprint(next);
+    setHostname(next.hostname);
+    if (activeMode === 'fresh') {
+      setUsername(next.username);
+    }
+  };
+
+  const handleSelectBoardPreset = (boardId: string) => {
+    const next = generateFingerprint({
+      boardId,
+      audioDisplayId: fingerprint.audioDisplayId,
+      keepUsername: username,
+    });
+    setFingerprint((prev) => ({
+      ...next,
+      macAddress: prev.macAddress,
+      macVendor: prev.macVendor,
+      uuid: prev.uuid,
+      machineId: prev.machineId,
+      smbios: {
+        ...next.smbios,
+        system: {
+          ...next.smbios.system,
+          uuid: prev.uuid,
+        },
+      },
+    }));
+    setHostname(next.hostname);
+  };
+
+  const handleSelectAudioDisplayPreset = (audioDisplayId: string) => {
+    const preset = AUDIO_DISPLAY_PRESETS.find((a) => a.id === audioDisplayId);
+    if (!preset) return;
+    setFingerprint((prev) => ({
+      ...prev,
+      audioDisplayId: preset.id,
+      audioDisplay: preset,
+    }));
+  };
 
   const proxyResult = useMemo(() => parseAndValidateProxies(proxyInput), [proxyInput]);
   const proxyValid = proxyResult.proxies.length > 0 && proxyResult.errors.length === 0;
@@ -189,8 +295,9 @@ export default function App() {
     if (!canGenerateSeed) return;
     const t0 = performance.now();
     const bundle = buildSeedBundle({
-      hostname,
-      username,
+      hostname: effectiveFingerprint.hostname,
+      username: effectiveFingerprint.username,
+      machineId: effectiveFingerprint.machineId,
       sshPublicKey,
       fallbackPassword,
       networkMode,
@@ -206,14 +313,61 @@ export default function App() {
 
   const handleDownloadHyperVScripts = () => {
     const ps1 = generateHyperVPowerShell({
-      vmName: hostname,
-      username,
+      vmName: effectiveFingerprint.hostname,
+      username: effectiveFingerprint.username,
       arch,
       cpuCount,
       memoryGB,
+      macAddress: effectiveFingerprint.macAddress,
+      biosGuid: effectiveFingerprint.uuid,
+      fingerprint: effectiveFingerprint,
     });
     // UTF-8 with BOM is essential for Windows PowerShell 5.1 to render Chinese text cleanly
     downloadText(ps1, 'Start-CageVM-HyperV.ps1', true);
+  };
+
+  const handleDownloadHyperVResetScript = () => {
+    const ps1 = generateHyperVResetPowerShell({
+      vmName: effectiveFingerprint.hostname,
+      username: effectiveFingerprint.username,
+      mode: rotationMode,
+      fingerprint: effectiveFingerprint,
+      arch,
+      cpuCount,
+      memoryGB,
+      cleanClaude,
+      cleanBrowser,
+      cleanCaches,
+    });
+    downloadText(ps1, 'Reset-CageVM-HyperV.ps1', true);
+  };
+
+  const handleDownloadKVMStartScript = () => {
+    const sh = generateKVMLaunchScript({
+      vmName: effectiveFingerprint.hostname,
+      username: effectiveFingerprint.username,
+      arch,
+      cpuCount,
+      memoryGB,
+      fingerprint: effectiveFingerprint,
+    });
+    downloadText(sh, 'Start-CageVM-KVM.sh', false);
+  };
+
+  const handleDownloadKVMRotateScript = () => {
+    const sh = generateKVMRotateScript({
+      vmName: effectiveFingerprint.hostname,
+      username: effectiveFingerprint.username,
+      mode: rotationMode,
+      fingerprint: effectiveFingerprint,
+      arch,
+      cpuCount,
+      memoryGB,
+      cleanClaude,
+      cleanBrowser,
+      cleanCaches,
+    });
+    downloadText(sh, 'Rotate-CageVM-KVM.sh', false);
   };
 
   const handleDownloadHyperVBat = () => {
@@ -221,12 +375,12 @@ export default function App() {
   };
 
   const handleDownloadVMware = () => {
-    const vmx = generateVMwareVmx({ vmName: hostname, username, arch, cpuCount, memoryGB });
-    downloadText(vmx, `${hostname || 'agent-ubuntu-01'}.vmx`, false);
+    const vmx = generateVMwareVmx({ vmName: effectiveFingerprint.hostname, username: effectiveFingerprint.username, arch, cpuCount, memoryGB });
+    downloadText(vmx, `${effectiveFingerprint.hostname || 'agent-ubuntu-01'}.vmx`, false);
   };
 
   const handleDownloadMac = () => {
-    const sh = generateMacScript({ vmName: hostname, username, arch, cpuCount, memoryGB });
+    const sh = generateMacScript({ vmName: effectiveFingerprint.hostname, username: effectiveFingerprint.username, arch, cpuCount, memoryGB });
     downloadText(sh, 'start-cage-vm-mac.sh', false);
   };
 
@@ -267,18 +421,79 @@ export default function App() {
 
   const previewContent = useMemo(() => {
     if (previewTab === 'none') return '';
+    if (previewTab === 'kvm-start') {
+      return generateKVMLaunchScript({
+        vmName: effectiveFingerprint.hostname,
+        username: effectiveFingerprint.username,
+        arch,
+        cpuCount,
+        memoryGB,
+        fingerprint: effectiveFingerprint,
+      });
+    }
+    if (previewTab === 'kvm-rotate') {
+      return generateKVMRotateScript({
+        vmName: effectiveFingerprint.hostname,
+        username: effectiveFingerprint.username,
+        mode: rotationMode,
+        fingerprint: effectiveFingerprint,
+        arch,
+        cpuCount,
+        memoryGB,
+        cleanClaude,
+        cleanBrowser,
+        cleanCaches,
+      });
+    }
+    if (previewTab === 'hyperv-reset') {
+      return generateHyperVResetPowerShell({
+        vmName: effectiveFingerprint.hostname,
+        username: effectiveFingerprint.username,
+        mode: rotationMode,
+        fingerprint: effectiveFingerprint,
+        arch,
+        cpuCount,
+        memoryGB,
+        cleanClaude,
+        cleanBrowser,
+        cleanCaches,
+      });
+    }
     if (previewTab === 'launcher') {
       if (format === 'vhdx') {
-        return generateHyperVPowerShell({ vmName: hostname, username, arch, cpuCount, memoryGB });
+        return generateHyperVPowerShell({
+          vmName: effectiveFingerprint.hostname,
+          username: effectiveFingerprint.username,
+          arch,
+          cpuCount,
+          memoryGB,
+          macAddress: effectiveFingerprint.macAddress,
+          biosGuid: effectiveFingerprint.uuid,
+          fingerprint: effectiveFingerprint,
+        });
       }
       if (format === 'vmdk') {
-        return generateVMwareVmx({ vmName: hostname, username, arch, cpuCount, memoryGB });
+        return generateVMwareVmx({
+          vmName: effectiveFingerprint.hostname,
+          username: effectiveFingerprint.username,
+          arch,
+          cpuCount,
+          memoryGB,
+        });
       }
-      return generateMacScript({ vmName: hostname, username, arch, cpuCount, memoryGB });
+      return generateKVMLaunchScript({
+        vmName: effectiveFingerprint.hostname,
+        username: effectiveFingerprint.username,
+        arch,
+        cpuCount,
+        memoryGB,
+        fingerprint: effectiveFingerprint,
+      });
     }
     const bundle = buildSeedBundle({
-      hostname,
-      username,
+      hostname: effectiveFingerprint.hostname,
+      username: effectiveFingerprint.username,
+      machineId: effectiveFingerprint.machineId,
       sshPublicKey,
       fallbackPassword,
       networkMode,
@@ -291,8 +506,11 @@ export default function App() {
   }, [
     previewTab,
     format,
-    hostname,
-    username,
+    effectiveFingerprint,
+    rotationMode,
+    cleanClaude,
+    cleanBrowser,
+    cleanCaches,
     arch,
     cpuCount,
     memoryGB,
@@ -436,9 +654,9 @@ export default function App() {
               },
               {
                 id: 'qcow2' as TargetFormat,
-                title: 'Mac UTM / Tart (.qcow2)',
-                badge: 'Apple Silicon / QEMU',
-                desc: '压缩 qcow2 镜像 + VirtioFS 共享目录与一键启动脚本。',
+                title: 'Linux KVM/QEMU & Mac UTM (.qcow2)',
+                badge: '完整 SMBIOS 硬件伪装',
+                desc: '支持 Linux KVM 满血 SMBIOS Type 1/2/3 + MAC/UUID 一键换机，亦兼容 Mac UTM/Tart。',
               },
             ].map((p) => (
               <button
@@ -680,7 +898,17 @@ export default function App() {
             </button>
           </div>
 
-          <div className="section-heading">3. 账户、SSH 公钥与虚拟机规格</div>
+          <div className="section-heading" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+            <span>3. 账户、硬件主机名、SSH 公钥与虚拟机规格</span>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ padding: '4px 10px', fontSize: '0.78rem', textTransform: 'none' }}
+              onClick={() => handleRandomizeFingerprint('fresh')}
+            >
+              <Shuffle size={13} /> 随机生成消费级主机名与用户名
+            </button>
+          </div>
           <div className="grid-2">
             <div className="field">
               <label htmlFor="vm-user">登录用户名</label>
@@ -1014,9 +1242,17 @@ export default function App() {
                       type="button"
                       className="btn btn-secondary"
                       disabled={!canGenerateSeed}
+                      onClick={handleDownloadHyperVResetScript}
+                    >
+                      <RotateCcw size={16} /> 3. 下载 Hyper-V 一键换机脚本 (Reset-CageVM-HyperV.ps1)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={!canGenerateSeed}
                       onClick={handleDownloadHyperVBat}
                     >
-                      <Play size={16} /> 3. 下载双击入口 (一键启动Hyper-V虚拟机.bat)
+                      <Play size={16} /> 4. 下载双击入口 (一键启动Hyper-V虚拟机.bat)
                     </button>
                     <div className="alert alert-sky" style={{ marginTop: 4, marginBottom: 0 }}>
                       <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 2 }} />
@@ -1045,19 +1281,37 @@ export default function App() {
                     disabled={!canGenerateSeed}
                     onClick={handleDownloadVMware}
                   >
-                    <Download size={17} /> 2. 下载 VMware 虚拟机配置 ({hostname}.vmx)
+                    <Download size={17} /> 2. 下载 VMware 虚拟机配置 ({effectiveFingerprint.hostname}.vmx)
                   </button>
                 )}
 
                 {format === 'qcow2' && (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={!canGenerateSeed}
-                    onClick={handleDownloadMac}
-                  >
-                    <Terminal size={17} /> 2. 下载 Mac UTM / QEMU 启动脚本 (start-cage-vm-mac.sh)
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={!canGenerateSeed}
+                      onClick={handleDownloadKVMStartScript}
+                    >
+                      <Terminal size={17} /> 2. 下载 Linux KVM/QEMU 启动脚本 (Start-CageVM-KVM.sh)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={!canGenerateSeed}
+                      onClick={handleDownloadKVMRotateScript}
+                    >
+                      <RotateCcw size={16} /> 3. 下载 Linux KVM 一键换机脚本 (Rotate-CageVM-KVM.sh)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      disabled={!canGenerateSeed}
+                      onClick={handleDownloadMac}
+                    >
+                      <Download size={16} /> 4. 下载 Mac UTM / QEMU 脚本 (start-cage-vm-mac.sh)
+                    </button>
+                  </>
                 )}
               </div>
 
@@ -1066,21 +1320,369 @@ export default function App() {
                 <span style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
                   <FileCode2 size={14} style={{ verticalAlign: -2 }} /> 预览本地合成文件：
                 </span>
-                {(['user-data', 'cage-config', 'launcher'] as const).map((t) => (
+                {(
+                  [
+                    { id: 'user-data', label: 'user-data' },
+                    { id: 'cage-config', label: 'cage-config.yaml' },
+                    { id: 'launcher', label: '启动脚本' },
+                    { id: 'kvm-start', label: 'KVM 启动' },
+                    { id: 'kvm-rotate', label: 'KVM 换机' },
+                    { id: 'hyperv-reset', label: 'Hyper-V 换机' },
+                  ] as const
+                ).map((t) => (
                   <button
-                    key={t}
+                    key={t.id}
                     type="button"
-                    className={`chip ${previewTab === t ? 'selected' : ''}`}
+                    className={`chip ${previewTab === t.id ? 'selected' : ''}`}
                     style={{ padding: '4px 10px', fontSize: '0.78rem' }}
-                    onClick={() => setPreviewTab((cur) => (cur === t ? 'none' : t))}
+                    onClick={() => setPreviewTab((cur) => (cur === t.id ? 'none' : t.id))}
                   >
-                    {t === 'user-data' ? 'user-data' : t === 'cage-config' ? 'cage-config.yaml' : '启动脚本'}
+                    {t.label}
                   </button>
                 ))}
               </div>
               {previewTab !== 'none' && <pre className="code-box" style={{ marginTop: 10 }}>{previewContent}</pre>}
             </section>
           </div>
+
+          {/* ONE-CLICK IDENTITY ROTATION & HARDWARE FINGERPRINT RESET PANEL */}
+          <section className="card">
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+              <div>
+                <h2 className="card-title">
+                  <Fingerprint size={20} color="#38bdf8" />
+                  一键换机与指纹重置（Linux KVM 满血伪装 &amp; Windows Hyper-V）
+                </h2>
+                <p className="card-desc" style={{ marginBottom: 0 }}>
+                  自动生成真实消费级主板 SMBIOS Type 1/2/3、消费级网卡 OUI MAC、UUID、machine-id 与音频/显示设备指纹（零 QEMU/KVM/Hyper-V 特征），并自动写入 <code>cage-seed.iso</code> 与一键换机脚本。
+                </p>
+              </div>
+              <div className="btn-row">
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => handleRandomizeFingerprint()}
+                >
+                  <Shuffle size={15} /> 随机换一套指纹
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  onClick={() => setShowCustomFingerprint((v) => !v)}
+                >
+                  {showCustomFingerprint ? '收起自定义覆盖' : '自定义覆盖'}
+                </button>
+              </div>
+            </div>
+
+            <div className="fp-preview-grid">
+              <div className="fp-cell">
+                <div className="fp-label">主机名 (Hostname)</div>
+                <div className="fp-value">{effectiveFingerprint.hostname}</div>
+                <div className="fp-sub">Linux 用户：{effectiveFingerprint.username}</div>
+              </div>
+              <div className="fp-cell">
+                <div className="fp-label">网卡 MAC (消费级 OUI)</div>
+                <div className="fp-value">{effectiveFingerprint.macAddress}</div>
+                <div className="fp-sub">{effectiveFingerprint.macVendor}</div>
+              </div>
+              <div className="fp-cell">
+                <div className="fp-label">SMBIOS UUID / BIOSGUID</div>
+                <div className="fp-value">{effectiveFingerprint.uuid}</div>
+                <div className="fp-sub">RFC 4122 v4</div>
+              </div>
+              <div className="fp-cell">
+                <div className="fp-label">Systemd Machine ID</div>
+                <div className="fp-value">{effectiveFingerprint.machineId}</div>
+                <div className="fp-sub">/etc/machine-id &amp; dbus</div>
+              </div>
+              <div className="fp-cell">
+                <div className="fp-label">SMBIOS 主板 (Type 1/2/3)</div>
+                <div className="fp-value">{effectiveFingerprint.smbios.baseboard.product}</div>
+                <div className="fp-sub">
+                  {effectiveFingerprint.smbios.baseboard.manufacturer} · SN: {effectiveFingerprint.smbios.baseboard.serial}
+                </div>
+              </div>
+              <div className="fp-cell">
+                <div className="fp-label">音频 / 显示设备预设</div>
+                <div className="fp-value">{effectiveFingerprint.audioDisplay.summary}</div>
+                <div className="fp-sub">
+                  {fingerprintValid ? '✓ 零虚拟化特征字符串' : '⚠ 存在自定义校验警告'}
+                </div>
+              </div>
+            </div>
+
+            {!fingerprintValid && (
+              <div className="alert alert-amber">
+                <AlertTriangle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div>
+                  <strong>自定义指纹校验提示：</strong>
+                  {!macValidation.valid && <div>• {macValidation.error}</div>}
+                  {!machineIdValid && <div>• machine-id 必须为 32 位非全零小写十六进制字符。</div>}
+                  {!uuidValid && <div>• UUID 必须符合标准 RFC 4122 v4 格式。</div>}
+                  {fingerprintLeaks.map((leak, idx) => (
+                    <div key={idx}>• 检测到虚拟化特征：{leak}</div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {showCustomFingerprint && (
+              <div style={{ marginTop: 12, padding: 14, borderRadius: 10, background: '#0a0f1a', border: '1px solid var(--border)' }}>
+                <div className="grid-3">
+                  <div className="field">
+                    <label htmlFor="fp-hostname">Hostname</label>
+                    <input
+                      id="fp-hostname"
+                      type="text"
+                      className="mono"
+                      value={hostname}
+                      onChange={(e) => setHostname(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="fp-user">Linux 用户名</label>
+                    <input
+                      id="fp-user"
+                      type="text"
+                      className="mono"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="fp-mac">静态 MAC 地址</label>
+                    <input
+                      id="fp-mac"
+                      type="text"
+                      className="mono"
+                      value={fingerprint.macAddress}
+                      onChange={(e) =>
+                        setFingerprint((prev) => ({ ...prev, macAddress: e.target.value.trim().toLowerCase() }))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="fp-uuid">UUID / BIOSGUID</label>
+                    <input
+                      id="fp-uuid"
+                      type="text"
+                      className="mono"
+                      value={fingerprint.uuid}
+                      onChange={(e) =>
+                        setFingerprint((prev) => ({
+                          ...prev,
+                          uuid: e.target.value.trim().toLowerCase(),
+                        }))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="fp-mid">Machine ID (32-hex)</label>
+                    <input
+                      id="fp-mid"
+                      type="text"
+                      className="mono"
+                      value={fingerprint.machineId}
+                      onChange={(e) =>
+                        setFingerprint((prev) => ({ ...prev, machineId: e.target.value.trim().toLowerCase() }))
+                      }
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="fp-board">SMBIOS 消费级主板预设</label>
+                    <select
+                      id="fp-board"
+                      value={fingerprint.boardId}
+                      onChange={(e) => handleSelectBoardPreset(e.target.value)}
+                    >
+                      {MOTHERBOARD_PRESETS.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label htmlFor="fp-audio">音频 / 显示预设</label>
+                  <select
+                    id="fp-audio"
+                    value={fingerprint.audioDisplayId}
+                    onChange={(e) => handleSelectAudioDisplayPreset(e.target.value)}
+                  >
+                    {AUDIO_DISPLAY_PRESETS.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.summary}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+
+            <div className="section-heading">换机模式选择</div>
+            <div className="grid-2">
+              <button
+                type="button"
+                className={`option-card ${rotationMode === 'fast' ? 'selected' : ''}`}
+                onClick={() => setRotationMode('fast')}
+              >
+                <div className="option-title">
+                  <span>快速换机（原地重置）</span>
+                  <span className="badge badge-sky">~10-30 秒</span>
+                </div>
+                <div className="option-sub">
+                  保留系统盘、已装 AI 开发工具与 Linux 用户名；轮换 UUID / SMBIOS / MAC / 主机名 / machine-id / SSH 主机密钥 / 音频显示预设，并支持按需清理应用登录态。
+                </div>
+              </button>
+
+              <button
+                type="button"
+                className={`option-card ${rotationMode === 'fresh' ? 'selected' : ''}`}
+                onClick={() => {
+                  setRotationMode('fresh');
+                  handleRandomizeFingerprint('fresh');
+                }}
+              >
+                <div className="option-title">
+                  <span>彻底换新机（模板重建）</span>
+                  <span className="badge badge-emerald">零磁盘残留</span>
+                </div>
+                <div className="option-sub">
+                  从本地缓存底座镜像重新克隆干净系统盘，连同 Linux 用户名、家目录与全部硬件/系统指纹彻底换新；自动挂载含新指纹的 <code>cage-seed.iso</code>。
+                </div>
+              </button>
+            </div>
+
+            {rotationMode === 'fast' && (
+              <div className="grid-3" style={{ marginTop: 12 }}>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={cleanClaude}
+                    onChange={(e) => setCleanClaude(e.target.checked)}
+                  />
+                  <div>
+                    <strong>清理 Claude Code 登录态</strong>
+                    <div className="field-hint" style={{ marginTop: 2 }}>
+                      <code>--clean-claude</code> (~/.claude*)
+                    </div>
+                  </div>
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={cleanBrowser}
+                    onChange={(e) => setCleanBrowser(e.target.checked)}
+                  />
+                  <div>
+                    <strong>清理浏览器指纹/Cookie</strong>
+                    <div className="field-hint" style={{ marginTop: 2 }}>
+                      <code>--clean-browser</code> (Chrome/Firefox)
+                    </div>
+                  </div>
+                </label>
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={cleanCaches}
+                    onChange={(e) => setCleanCaches(e.target.checked)}
+                  />
+                  <div>
+                    <strong>清理用户本地缓存</strong>
+                    <div className="field-hint" style={{ marginTop: 2 }}>
+                      <code>--clean-caches</code> (~/.cache / npm)
+                    </div>
+                  </div>
+                </label>
+              </div>
+            )}
+
+            <div className="alert alert-emerald" style={{ marginTop: 14 }}>
+              <ShieldCheck size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <strong>宿主机项目文件夹、代理配置与 SSH 公钥永久保留，绝不触碰：</strong>
+                无论选择「快速换机」还是「彻底换新机」，宿主机共享项目目录（<code>/mnt/host-project</code>）、
+                Fail-Closed 代理配置（<code>/etc/cage-net/fallback.yaml</code> &amp; <code>config.yaml</code>）、
+                <code>~/workspace</code> 与 <code>~/.ssh/authorized_keys</code> 均受白名单硬保护，绝不被删除或覆盖。
+              </div>
+            </div>
+
+            <div className="grid-2" style={{ marginTop: 14 }}>
+              <div className="platform-download-box">
+                <div className="option-title">
+                  <span>Linux KVM / QEMU（推荐 · 完整 SMBIOS 硬件伪装）</span>
+                  <span className="badge badge-emerald">满血 100%</span>
+                </div>
+                <div className="option-sub" style={{ marginTop: 0 }}>
+                  完整注入消费级主板 SMBIOS Type 1/2/3、UUID、消费级 OUI MAC（默认桥接/macvtap 直连局域网接入 ClashForge 1:1）、音频/显示预设与持久 9p/VirtioFS 宿主机共享目录。
+                </div>
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="btn btn-emerald"
+                    onClick={handleDownloadKVMStartScript}
+                  >
+                    <Download size={15} /> Start-CageVM-KVM.sh
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleDownloadKVMRotateScript}
+                  >
+                    <RotateCcw size={15} /> Rotate-CageVM-KVM.sh
+                  </button>
+                </div>
+              </div>
+
+              <div className="platform-download-box">
+                <div className="option-title">
+                  <span>Windows Hyper-V（PowerShell 5.1 兼容）</span>
+                  <span className="badge badge-sky">MAC + BIOSGUID</span>
+                </div>
+                <div className="option-sub" style={{ marginTop: 0 }}>
+                  支持静态消费级 OUI MAC、WMI <code>BIOSGUID</code> 轮换与 Guest 内部安全重置（注：Hyper-V 固件 SMBIOS 制造商仍固定为 Microsoft Corporation，需完整主板伪装请选用 Linux KVM/QEMU）。
+                </div>
+                <div className="btn-row">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={handleDownloadHyperVScripts}
+                  >
+                    <Download size={15} /> Start-CageVM-HyperV.ps1
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={handleDownloadHyperVResetScript}
+                  >
+                    <RotateCcw size={15} /> Reset-CageVM-HyperV.ps1
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="btn-row" style={{ marginTop: 12, justifyContent: 'space-between' }}>
+              <span className="field-hint" style={{ marginTop: 0 }}>
+                Guest 内单行安全换机命令：
+                <code>
+                  sudo cage-net reset-identity --hostname {effectiveFingerprint.hostname} --machine-id {effectiveFingerprint.machineId}
+                  {cleanClaude ? ' --clean-claude' : ''}
+                  {cleanBrowser ? ' --clean-browser' : ''}
+                  {cleanCaches ? ' --clean-caches' : ''}
+                </code>
+              </span>
+              <button
+                type="button"
+                className="btn btn-emerald"
+                disabled={!canGenerateSeed}
+                onClick={handleGenerateSeedIso}
+              >
+                <Download size={15} /> 下载含新指纹的 cage-seed.iso
+              </button>
+            </div>
+          </section>
 
           <section className="card">
             <h2 className="card-title">

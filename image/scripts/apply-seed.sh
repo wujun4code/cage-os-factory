@@ -50,6 +50,8 @@ echo "[cage-seed] Applying configuration from $CONFIG_SRC ..."
 python3 - "$CONFIG_SRC" <<'PYEOF'
 import os
 import pwd
+import re
+import subprocess
 import sys
 import yaml
 
@@ -66,6 +68,8 @@ if policy not in ("en_US_exit_locale", "follow_exit_full"):
     policy = "en_US_exit_locale"
 
 username = str(data.get("username", "agent")).strip() or "agent"
+hostname = str(data.get("hostname", "")).strip().lower()
+machine_id = str(data.get("machine_id", "")).strip().lower()
 mgmt_target = str(data.get("mgmt_probe_target", "auto")).strip() or "auto"
 mgmt_ports = data.get("mgmt_probe_ports")
 if not isinstance(mgmt_ports, list) or len(mgmt_ports) == 0:
@@ -127,6 +131,71 @@ os.chown(ws, uid, gid)
 host_mnt = "/mnt/host-project"
 os.makedirs(host_mnt, exist_ok=True)
 os.chown(host_mnt, uid, gid)
+
+# Apply optional initial hostname from cage-config.yaml
+if hostname and re.match(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", hostname):
+    old_host = ""
+    if os.path.exists("/etc/hostname"):
+        with open("/etc/hostname", "r", encoding="utf-8") as f:
+            old_host = f.read().strip()
+    with open("/etc/hostname", "w", encoding="utf-8") as f:
+        f.write(hostname + "\n")
+    os.chmod("/etc/hostname", 0o644)
+
+    hosts_lines = []
+    if os.path.exists("/etc/hosts"):
+        with open("/etc/hosts", "r", encoding="utf-8") as f:
+            hosts_lines = f.read().splitlines()
+    out_lines = []
+    has_127011 = False
+    has_localhost = False
+    for line in hosts_lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(line)
+            continue
+        parts = stripped.split()
+        if len(parts) >= 2 and parts[0] == "127.0.0.1":
+            has_localhost = True
+            if old_host and old_host != "localhost":
+                parts = [parts[0]] + [hostname if tok == old_host else tok for tok in parts[1:]]
+                out_lines.append("\t".join(parts))
+                continue
+        if len(parts) >= 2 and parts[0] == "127.0.1.1":
+            out_lines.append(f"127.0.1.1\t{hostname}")
+            has_127011 = True
+            continue
+        out_lines.append(line)
+    if not has_localhost:
+        out_lines.append("127.0.0.1\tlocalhost")
+    if not has_127011:
+        out_lines.append(f"127.0.1.1\t{hostname}")
+    with open("/etc/hosts", "w", encoding="utf-8") as f:
+        f.write("\n".join(out_lines) + "\n")
+    try:
+        subprocess.run(["hostnamectl", "set-hostname", hostname], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        pass
+    print(f"[cage-seed] Applied seed hostname: {hostname}")
+
+# Apply optional initial 32-hex machine_id from cage-config.yaml
+if machine_id and re.match(r"^[0-9a-f]{32}$", machine_id) and machine_id != "0" * 32:
+    if os.path.exists("/etc/machine-id"):
+        os.chmod("/etc/machine-id", 0o644)
+    with open("/etc/machine-id", "w", encoding="utf-8") as f:
+        f.write(machine_id + "\n")
+    os.chmod("/etc/machine-id", 0o444)
+
+    dbus_mid = "/var/lib/dbus/machine-id"
+    if os.path.islink(dbus_mid):
+        pass
+    elif os.path.isdir("/var/lib/dbus"):
+        if os.path.exists(dbus_mid):
+            os.chmod(dbus_mid, 0o644)
+        with open(dbus_mid, "w", encoding="utf-8") as f:
+            f.write(machine_id + "\n")
+        os.chmod(dbus_mid, 0o444)
+    print(f"[cage-seed] Applied seed machine_id: {machine_id[:8]}...")
 PYEOF
 
 # Remove any cloud-init plaintext leftover if present
