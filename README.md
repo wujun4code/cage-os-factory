@@ -33,6 +33,7 @@
 | 组件 | 路径 | 说明 |
 | --- | --- | --- |
 | `cage-netd` / `cage-net` | `cmd/`、`internal/` | Go 单二进制 Fail-Closed `EgressGate` 守卫、90s 租约巡检、纯行为探测 ClashForge 1:1 接管、本地 Mihomo + 隧道 DoH 兜底、出口身份/习惯同步（`internal/identity`） |
+| `cage-export` 跨平台导出器 | `cmd/cage-export/`、`internal/exporter/`、`scripts/export/` | 将原版 Claude Cage（Lima / `.tar.gz.age`）或任意 VM 磁盘离线清理、注入 Cage OS / 普通 DHCP 并一键导出为 `vhdx`/`vdi`/`ova`/`vmdk`/`qcow2`/`raw` + 启动脚本，详见 [docs/CAGE_EXPORT.md](./docs/CAGE_EXPORT.md) |
 | Ubuntu 24.04 镜像工厂 | `image/`、`.github/workflows/build-image.yml` | 无嵌套虚拟化 `losetup + chroot` 定制脚本、开机锁死 `cage-boot-lock.service`、零上传种子注入 `apply-seed.sh`、自动输出 Hyper-V `.vhdx.zip` / VMware `.vmdk` / Mac `.qcow2` |
 | 纯前端配置工作台 | `web/`、`.github/workflows/deploy-pages.yml` | React + Vite + TypeScript，内置零依赖 ISO-9660（Rock Ridge + Joliet）生成器、多协议代理校验器、Releases 读取与按需触发 Actions 动态编译 |
 

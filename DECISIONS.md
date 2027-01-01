@@ -78,3 +78,19 @@
      - 严格保持 Windows PowerShell 5.1 兼容性（UTF-8 BOM + CRLF、无 PS7+ 运算符），并通过 PowerShell 5.1 AST 解析器与 Vitest 单元测试双验证。
   3. **前端 Step 4 增补双机实验室闭环指引**：
      - 在 Hyper-V 交付卡片中提供直达本地 ClashForge Hyper-V 虚拟路由器页面的指引（先建 `ClashForge-LAN` 交换机 → 双击脚本自动接入 → 在 `http://192.168.77.1:7777` 勾选开启 Cage 模式），实现零改动家庭主路由即可完成全链路实测。
+
+---
+
+## 8. 跨平台干净镜像导出与多格式转换器（`cage-export`）
+
+- **决策**：新增独立模块化 CLI `cmd/cage-export` + `internal/exporter/` + `scripts/export/cage-export-clean.sh` + `scripts/export/Dockerfile.exporter`，实现从原版 Claude Cage（Lima v2 + Debian 13、`disk` 或旧版 `diffdisk`+`basedisk`、`age` 加密 `.tar.gz.age` 备份）或任意现有虚拟磁盘一键导出为 6 种跨虚拟化平台镜像（`vhdx` / `vdi` / `ova` / `vmdk` / `qcow2` / `raw`）。
+- **原因与关键工程取舍**：
+  1. **纯 Go 零外部依赖 `age` 解密与 DMTF OVA 打包**：
+     - 通过 `filippo.io/age` 在 Go 层直接流式解密 `.tar.gz.age` 备份（口令仅来自 `--password-file` 或隐藏终端输入，严禁出现在命令行参数与日志中），并强制校验 tar 路径防 Zip-Slip 穿越。
+     - 在 `internal/exporter/ova.go` 实现严格符合 DMTF DSP0243 规范的纯 Go OVF 1.0 + SHA256 `.mf` + POSIX USTAR `.ova` 打包器（严格保证 `.ovf` 位于首位、其次 `.mf`、最后流式写入 `streamOptimized` `.vmdk`），无需依赖 `ovftool` 或本机安装 VirtualBox 即可生成一键可导入的 `.ova`。
+  2. **跨发行版（Debian 13 / Ubuntu 24.04）离线 Sysprep 与跨平台可启动加固**：
+     - `scripts/export/cage-export-clean.sh` 使用 `trap cleanup EXIT INT TERM` 确保任何中断下 `mount`/`losetup` 零泄漏；自动按卷标和文件系统探测定位 rootfs / `/boot` / ESP 分区。
+     - 支持 `--mode clean`（保留开发工具链，彻底擦除 `machine-id`、SSH host keys、日志、历史记录、个人 AI/云/SSH/浏览器凭证与旧代理密钥）与 `--mode migrate`（保留个人工作区与凭证，仅剥离 Lima/旧 Cage 宿主机耦合），并支持 `--network cage-os`（注入 `cage-netd` / `boot-lock.nft` / `CIDATA` 与通配 `e*`/`mv-*` DHCP，同时写入 Netplan 与 `systemd-networkd` 兼容 Debian 13）或 `--network plain`（恢复标准 DHCP + DNS）。
+     - 自动将 `/etc/fstab` 中硬编码 `/dev/vd*`/`/dev/sd*` 改写为 `UUID=`、清理 `9p`/`virtiofs`/Lima 宿主机挂载项与持久网卡 MAC udev 规则、补齐 ESP 回退引导 `EFI/BOOT/BOOTX64.EFI`（/ `BOOTAA64.EFI`）、执行 `fstrim` 压缩并对 VHDX 严格执行 1 MiB 对齐，彻底解决跨 Hyper-V Gen 2 / VirtualBox / VMware / KVM 无法引导问题。
+  3. **Linux 原生 + Windows 自动桥接双后端（WSL2 / Docker）**：
+     - Linux 宿主机直接原生运行 `qemu-img` + `losetup -fP` + `mount`/`chroot`；Windows 宿主机（`cage-export.exe`）按 `WSL2`（自动转换 `D:\...` → `/mnt/d/...`）→ `Docker`（`--privileged` + `Dockerfile.exporter`）自动桥接，同时在 `--skip-clean` 且本机有 `qemu-img` 时允许免桥接直转，并提供 `cage-export doctor` 环境自检与 `--dry-run` 全链路计划预览。

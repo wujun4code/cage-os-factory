@@ -1,0 +1,26 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update -y && \
+    apt-get install -y --no-install-recommends \
+      qemu-utils \
+      util-linux \
+      e2fsprogs \
+      gdisk \
+      parted \
+      dosfstools \
+      udev \
+      bash \
+      coreutils \
+      ca-certificates \
+      curl \
+      gzip && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY scripts/export/cage-export-clean.sh /usr/local/bin/cage-export-clean.sh
+RUN chmod 0755 /usr/local/bin/cage-export-clean.sh
+
+WORKDIR /work
+ENTRYPOINT ["/bin/bash", "-c"]
