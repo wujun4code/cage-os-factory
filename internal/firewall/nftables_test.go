@@ -29,7 +29,7 @@ func TestBuildRuleset_AllStatesFailClosed(t *testing.T) {
 		MgmtBlockPort: 7777,
 	})
 	for _, want := range []string{
-		`meta skuid "cage-proxy" accept`,
+		`meta skuid "cage-proxy" ct mark set 0x1c2 accept`,
 		"meta l4proto tcp redirect to :7892",
 		"ip daddr 192.168.10.1 tcp dport 7777 drop",
 		"192.168.0.0/16",

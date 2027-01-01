@@ -1,8 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestValidateFallbackData_ValidAndLoopbackRejected(t *testing.T) {
@@ -83,5 +86,36 @@ func TestDefaultConfig_DynamicMgmtProbeTarget(t *testing.T) {
 	ports := cfg.EffectiveMgmtProbePorts()
 	if len(ports) != 3 || ports[0] != 7777 || ports[1] != 22 || ports[2] != 80 {
 		t.Fatalf("expected default management ports [7777 22 80], got %v", ports)
+	}
+}
+
+func TestRenderMihomoConfig_BootstrapsProxyHostnamesWithoutSystemDNS(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.DoHEndpoints = []string{"https://dns.example/dns-query", "https://1.1.1.1/dns-query"}
+	rendered, err := RenderMihomoConfig(cfg, []map[string]any{{"name": "n", "type": "ss", "server": "edge.example.net", "port": 443}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		DNS   map[string]any `yaml:"dns"`
+		Rules []string       `yaml:"rules"`
+	}
+	if err := yaml.Unmarshal(rendered, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.DNS["enable"] != true || doc.DNS["listen"] != nil {
+		t.Fatalf("expected an internal-only resolver, got %v", doc.DNS)
+	}
+	if got := fmt.Sprint(doc.DNS["proxy-server-nameserver"]); got != fmt.Sprint(cfg.DoHEndpoints) {
+		t.Errorf("proxy-server-nameserver = %s", got)
+	}
+	if got := fmt.Sprint(doc.DNS["default-nameserver"]); got != "[https://1.1.1.1/dns-query]" {
+		t.Errorf("default-nameserver must be IP-literal DoH only, got %s", got)
+	}
+	// Offline start: no rule may need GeoIP.dat or GeoSite.dat.
+	for _, r := range doc.Rules {
+		if strings.HasPrefix(r, "GEO") || strings.HasPrefix(r, "RULE-SET") {
+			t.Errorf("rule %q needs external data", r)
+		}
 	}
 }

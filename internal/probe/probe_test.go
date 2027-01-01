@@ -22,6 +22,10 @@ type fakeEnv struct {
 	ipv6Blocked   bool
 	geo           identity.GeoInfo
 	geoErr        error
+	domesticIP    string // empty: same exit as geo.IP
+	domesticErr   error
+	domesticCC    string
+	exitLookups   *int
 }
 
 func (f fakeEnv) DefaultGateway() (string, error) {
@@ -31,10 +35,15 @@ func (f fakeEnv) DefaultGateway() (string, error) {
 	return f.gw, nil
 }
 func (f fakeEnv) CheckGatewayReachable(context.Context, string) bool { return f.gwReachable }
-func (f fakeEnv) ResolveExternalDNS(context.Context, string) ([]string, error) {
+func (f fakeEnv) ResolveViaGateway(context.Context, string, string) ([]string, error) {
 	return f.dnsAddrs, f.dnsErr
 }
-func (f fakeEnv) CheckTCPBlocked(_ context.Context, addr string) bool {
+
+// The upstream verdict must never rest on an ordinary socket: this VM's own firewall blocks it.
+func (f fakeEnv) CheckTCPBlocked(context.Context, string) bool {
+	panic("upstream probe used an unmarked socket")
+}
+func (f fakeEnv) CheckUpstreamTCPBlocked(_ context.Context, addr string) bool {
 	if f.probedTCP != nil {
 		*f.probedTCP = append(*f.probedTCP, addr)
 	}
@@ -46,7 +55,22 @@ func (f fakeEnv) CheckTCPBlocked(_ context.Context, addr string) bool {
 func (f fakeEnv) CheckUDPQuicBlocked(context.Context) bool { return f.quicBlocked }
 func (f fakeEnv) CheckIPv6Blocked(context.Context) bool    { return f.ipv6Blocked }
 func (f fakeEnv) ResolveExitGeo(context.Context, string) (identity.GeoInfo, error) {
+	panic("upstream probe used an unmarked socket")
+}
+func (f fakeEnv) ResolveUpstreamExitGeo(context.Context, string) (identity.GeoInfo, error) {
+	if f.exitLookups != nil {
+		*f.exitLookups++
+	}
 	return f.geo, f.geoErr
+}
+func (f fakeEnv) FetchUpstreamExitIP(context.Context, string, string) (string, error) {
+	if f.domesticIP == "" {
+		return f.geo.IP, f.domesticErr
+	}
+	return f.domesticIP, f.domesticErr
+}
+func (f fakeEnv) LookupUpstreamIPGeo(_ context.Context, _, ip string) (identity.GeoInfo, error) {
+	return identity.GeoInfo{IP: ip, CountryCode: f.domesticCC}, nil
 }
 
 func TestParseProcNetRouteGateway_DynamicGateways(t *testing.T) {
