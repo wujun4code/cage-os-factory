@@ -4,4 +4,4 @@ package mihomo
 
 import "os/exec"
 
-func configureCredential(_ *exec.Cmd, _ string) {}
+func configureCredential(_ *exec.Cmd, _ ownership) {}

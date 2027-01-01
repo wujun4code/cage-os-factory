@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wujun4code/cage-os-factory/internal/config"
 	"github.com/wujun4code/cage-os-factory/internal/identity"
 )
 
@@ -27,6 +28,7 @@ type Result struct {
 	GatewayIP         string           `json:"gateway_ip"`
 	GatewayReachable  bool             `json:"gateway_reachable"`
 	DNSWorks          bool             `json:"dns_works"`
+	FakeIPDetected    bool             `json:"fake_ip_detected"`
 	MgmtTargets       []string         `json:"mgmt_targets,omitempty"`
 	MgmtExposed       []string         `json:"mgmt_exposed,omitempty"`
 	MgmtPlaneBlocked  bool             `json:"mgmt_plane_blocked"`
@@ -34,6 +36,8 @@ type Result struct {
 	IPv6Blocked       bool             `json:"ipv6_blocked"`
 	ExitGeo           identity.GeoInfo `json:"exit_geo"`
 	ExitValid         bool             `json:"exit_valid"`
+	DomesticExitIP    string           `json:"domestic_exit_ip,omitempty"`
+	DomesticExitConsistent bool `json:"domestic_exit_consistent"`
 	UpstreamHealthy   bool             `json:"upstream_healthy"`
 	FailureReasons    []string         `json:"failure_reasons,omitempty"`
 }
@@ -42,11 +46,19 @@ type Result struct {
 type Environment interface {
 	DefaultGateway() (string, error)
 	CheckGatewayReachable(ctx context.Context, gw string) bool
-	ResolveExternalDNS(ctx context.Context, host string) ([]string, error)
+	// CheckTCPBlocked uses ordinary sockets, subject to this VM's own firewall.
 	CheckTCPBlocked(ctx context.Context, addr string) bool
 	CheckUDPQuicBlocked(ctx context.Context) bool
 	CheckIPv6Blocked(ctx context.Context) bool
 	ResolveExitGeo(ctx context.Context, proxyURL string) (identity.GeoInfo, error)
+
+	// The methods below use marked sockets that skip this VM's own drop rules and go through gw, so
+	// they observe what the upstream router really does.
+	CheckUpstreamTCPBlocked(ctx context.Context, addr string) bool
+	ResolveViaGateway(ctx context.Context, gw, host string) ([]string, error)
+	ResolveUpstreamExitGeo(ctx context.Context, gw string) (identity.GeoInfo, error)
+	FetchUpstreamExitIP(ctx context.Context, gw, url string) (string, error)
+	LookupUpstreamIPGeo(ctx context.Context, gw, ip string) (identity.GeoInfo, error)
 }
 
 type SystemEnv struct {
@@ -178,7 +190,7 @@ func (e *SystemEnv) CheckGatewayReachable(ctx context.Context, gw string) bool {
 		return false
 	}
 	// Try DNS port 53 TCP or UDP socket connect on the gateway
-	d := net.Dialer{Timeout: 2 * time.Second}
+	d := probeDialer(2 * time.Second)
 	if conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(gw, "53")); err == nil {
 		_ = conn.Close()
 		return true
@@ -203,13 +215,8 @@ func (e *SystemEnv) CheckGatewayReachable(ctx context.Context, gw string) bool {
 	return false
 }
 
-func (e *SystemEnv) ResolveExternalDNS(ctx context.Context, host string) ([]string, error) {
-	r := &net.Resolver{}
-	c, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-	return r.LookupHost(c, host)
-}
-
+// CheckTCPBlocked reports whether an ordinary (unmarked) connection from this VM is blocked, that is,
+// the isolation an agent process actually experiences.
 func (e *SystemEnv) CheckTCPBlocked(ctx context.Context, addr string) bool {
 	d := net.Dialer{Timeout: 1500 * time.Millisecond}
 	conn, err := d.DialContext(ctx, "tcp", addr)
@@ -259,11 +266,13 @@ func (e *SystemEnv) ResolveExitGeo(ctx context.Context, proxyURL string) (identi
 
 // RunUpstreamBehaviorProbe executes the Option-A behavioral detection against the active LAN gateway.
 func RunUpstreamBehaviorProbe(ctx context.Context, env Environment, mgmtTarget string, disallowedCCs []string) Result {
-	return RunUpstreamBehaviorProbeWithPorts(ctx, env, mgmtTarget, DefaultMgmtPorts, disallowedCCs)
+	return RunUpstreamBehaviorProbeWithPorts(ctx, env, mgmtTarget, DefaultMgmtPorts, disallowedCCs, config.DefaultDomesticProbeURLs())
 }
 
-// RunUpstreamBehaviorProbeWithPorts executes the Option-A behavioral detection with explicit management ports.
-func RunUpstreamBehaviorProbeWithPorts(ctx context.Context, env Environment, mgmtTarget string, mgmtPorts []int, disallowedCCs []string) Result {
+// RunUpstreamBehaviorProbeWithPorts executes the Option-A behavioral detection with explicit management
+// ports and domestic exit-check URLs. Public exit checks run only once every local check has passed, so
+// an ordinary router never causes direct requests to those sites.
+func RunUpstreamBehaviorProbeWithPorts(ctx context.Context, env Environment, mgmtTarget string, mgmtPorts []int, disallowedCCs, domesticURLs []string) Result {
 	res := Result{}
 	gw, err := env.DefaultGateway()
 	if err != nil || gw == "" {
@@ -275,20 +284,15 @@ func RunUpstreamBehaviorProbeWithPorts(ctx context.Context, env Environment, mgm
 	res.GatewayReachable = env.CheckGatewayReachable(ctx, gw)
 	if !res.GatewayReachable {
 		res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("gateway %s not responding on DNS port 53", gw))
+		return res
 	}
-
-	addrs, err := env.ResolveExternalDNS(ctx, "api.github.com")
-	if err == nil && len(addrs) > 0 {
-		res.DNSWorks = true
-	} else {
-		res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("upstream port-53 DNS resolution failed: %v", err))
-	}
+	checkGatewayDNS(ctx, env, &res)
 
 	targets := ResolveMgmtTargets(gw, mgmtTarget, mgmtPorts)
 	res.MgmtTargets = targets
 	res.MgmtPlaneBlocked = len(targets) > 0
 	for _, target := range targets {
-		if !env.CheckTCPBlocked(ctx, target) {
+		if !env.CheckUpstreamTCPBlocked(ctx, target) {
 			res.MgmtPlaneBlocked = false
 			res.MgmtExposed = append(res.MgmtExposed, target)
 		}
@@ -311,13 +315,18 @@ func RunUpstreamBehaviorProbeWithPorts(ctx context.Context, env Environment, mgm
 		res.FailureReasons = append(res.FailureReasons, "IPv6 egress is not blocked by upstream")
 	}
 
-	geo, err := env.ResolveExitGeo(ctx, "")
+	if len(res.FailureReasons) > 0 {
+		return res
+	}
+
+	geo, err := env.ResolveUpstreamExitGeo(ctx, gw)
 	if err != nil {
 		res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("exit IP verification failed: %v", err))
 	} else {
 		res.ExitGeo = geo
 		if isValidPublicExit(geo, disallowedCCs) {
 			res.ExitValid = true
+			checkDomesticExit(ctx, env, domesticURLs, disallowedCCs, &res)
 		} else {
 			res.FailureReasons = append(res.FailureReasons, fmt.Sprintf("exit IP %s (country=%s) failed non-direct/disallowed policy", geo.IP, geo.CountryCode))
 		}
@@ -325,10 +334,12 @@ func RunUpstreamBehaviorProbeWithPorts(ctx context.Context, env Environment, mgm
 
 	res.UpstreamHealthy = res.GatewayReachable &&
 		res.DNSWorks &&
+		!res.FakeIPDetected &&
 		res.MgmtPlaneBlocked &&
 		res.UDPQuicBlocked &&
 		res.IPv6Blocked &&
-		res.ExitValid
+		res.ExitValid &&
+		res.DomesticExitConsistent
 
 	return res
 }

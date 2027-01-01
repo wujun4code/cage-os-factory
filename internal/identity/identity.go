@@ -242,6 +242,29 @@ func DefaultGeoSources() []GeoSource {
 	}
 }
 
+// LookupIP geolocates a specific address rather than the caller's own exit.
+func LookupIP(ctx context.Context, client *http.Client, ip string) (GeoInfo, error) {
+	urls := map[string]string{
+		"ipinfo.io": "https://ipinfo.io/" + url.PathEscape(ip) + "/json",
+		"ipapi.co":  "https://ipapi.co/" + url.PathEscape(ip) + "/json/",
+	}
+	var sources []GeoSource
+	for _, src := range DefaultGeoSources() {
+		if u, ok := urls[src.Name]; ok {
+			src.URL = u
+			sources = append(sources, src)
+		}
+	}
+	geo, err := (&Resolver{Sources: sources}).ResolveWithClient(ctx, client)
+	if err != nil {
+		return GeoInfo{}, err
+	}
+	if geo.IP != ip {
+		return GeoInfo{}, fmt.Errorf("geoip answered for %s instead of %s", geo.IP, ip)
+	}
+	return geo, nil
+}
+
 // Resolver queries GeoIP endpoints over the active egress path.
 type Resolver struct {
 	Sources []GeoSource
