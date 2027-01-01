@@ -8,6 +8,7 @@ export type IdentityPolicy = 'en_US_exit_locale' | 'follow_exit_full';
 export interface SeedConfig {
   hostname: string;
   username: string;
+  machineId?: string;
   sshPublicKey: string;
   fallbackPassword: string;
   networkMode: NetworkMode;
@@ -25,8 +26,11 @@ export interface GeneratedSeedFiles {
 }
 
 export function buildSeedBundle(cfg: SeedConfig, now = new Date()): GeneratedSeedFiles {
-  const hostname = (cfg.hostname || 'agent-ubuntu-01').trim().replace(/[^a-zA-Z0-9-]/g, '-');
-  const username = (cfg.username || 'agent').trim().replace(/[^a-z_][a-z0-9_-]*/g, '') || 'agent';
+  const hostname = (cfg.hostname || 'agent-ubuntu-01').trim().toLowerCase().replace(/[^a-z0-9-]/g, '-');
+  const cleanedUser = (cfg.username || 'agent').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  const username = cleanedUser
+    ? (/^[a-z_]/.test(cleanedUser) ? cleanedUser : `u${cleanedUser}`).slice(0, 32)
+    : 'agent';
   const instanceId = `cage-${hostname}-${Math.floor(now.getTime() / 1000)}`;
 
   const metaData = `instance-id: ${instanceId}\nlocal-hostname: ${hostname}\n`;
@@ -71,10 +75,17 @@ export function buildSeedBundle(cfg: SeedConfig, now = new Date()): GeneratedSee
 
   const userData = `#cloud-config\n${yaml.dump(cloudConfig, { lineWidth: 120, noRefs: true })}`;
 
-  const cageConfigObj = {
+  const normalizedMachineId = (cfg.machineId || '').trim().toLowerCase();
+  const validMachineId =
+    /^[0-9a-f]{32}$/.test(normalizedMachineId) && normalizedMachineId !== '0'.repeat(32)
+      ? normalizedMachineId
+      : undefined;
+
+  const cageConfigObj: Record<string, unknown> = {
     version: 1,
     username,
     hostname,
+    ...(validMachineId ? { machine_id: validMachineId } : {}),
     mode: cfg.networkMode,
     identity_policy: cfg.identityPolicy,
     workspace_git: cfg.enableWorkspace,

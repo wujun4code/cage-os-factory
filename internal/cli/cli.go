@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/wujun4code/cage-os-factory/internal/config"
+	"github.com/wujun4code/cage-os-factory/internal/fingerprint"
 	"github.com/wujun4code/cage-os-factory/internal/gate"
 )
 
@@ -54,6 +55,10 @@ func Run(args []string, defaultToDaemon bool, stdout, stderr io.Writer) int {
 		return runCheck(configPath, subArgs, stdout, stderr)
 	case "sync-identity":
 		return runSyncIdentity(configPath, subArgs, stdout, stderr)
+	case "fingerprint":
+		return runFingerprint(subArgs, stdout, stderr)
+	case "reset-identity":
+		return runResetIdentity(subArgs, stdout, stderr)
 	case "gate":
 		return runGate(configPath, subArgs, stdout, stderr)
 	default:
@@ -74,6 +79,10 @@ Commands:
   mode <auto|local|upstream>  Switch egress mode and reconcile immediately
   check [--json]              Run the 11-point Cage security self-check
   sync-identity [--json]      Sync OS timezone and regional locale habits to active exit IP
+  fingerprint [--inspect] [--json] [--qemu-args]
+                              Generate realistic consumer hardware fingerprint or inspect current host
+  reset-identity [flags]      Safely rotate machine-id, hostname, SSH host keys & optional app data
+                              (preserves /etc/cage-net/*, ~/workspace, /mnt/host-project & SSH keys)
   gate <open|close>           Force-open (reconcile + verify) or Fail-Closed lock the gate
   daemon                      Run the cage-netd guardian loop (90s lease renewal)
   version                     Print version`)
@@ -316,5 +325,133 @@ func runGate(configPath string, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintf(stdout, "Gate is OPEN (backend=%s exit=%v)\n", st.ActiveBackend, st.ExitGeo)
+	return 0
+}
+
+func runFingerprint(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("fingerprint", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	inspect := fs.Bool("inspect", false, "inspect current host DMI/SMBIOS, machine-id, and MAC for hypervisor leaks")
+	asJSON := fs.Bool("json", false, "output JSON")
+	qemuArgs := fs.Bool("qemu-args", false, "print QEMU -uuid and -smbios command-line arguments")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	if *inspect {
+		rep := fingerprint.InspectHost()
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+			return 0
+		}
+		fmt.Fprintf(stdout, "Hostname       : %s\n", rep.Hostname)
+		fmt.Fprintf(stdout, "Machine ID     : %s\n", rep.MachineID)
+		if rep.MACAddress != "" {
+			fmt.Fprintf(stdout, "Primary MAC    : %s\n", rep.MACAddress)
+		}
+		if rep.SystemVendor != "" || rep.ProductName != "" {
+			fmt.Fprintf(stdout, "SMBIOS System  : %s / %s\n", rep.SystemVendor, rep.ProductName)
+		}
+		if rep.BoardVendor != "" || rep.BoardName != "" {
+			fmt.Fprintf(stdout, "SMBIOS Board   : %s / %s\n", rep.BoardVendor, rep.BoardName)
+		}
+		if rep.BIOSVendor != "" {
+			fmt.Fprintf(stdout, "BIOS Vendor    : %s\n", rep.BIOSVendor)
+		}
+		if rep.Clean {
+			fmt.Fprintln(stdout, "Hypervisor Check: CLEAN (no hypervisor signatures detected)")
+		} else {
+			fmt.Fprintf(stdout, "Hypervisor Check: %d signature(s) detected:\n", len(rep.HypervisorLeaks))
+			for _, leak := range rep.HypervisorLeaks {
+				fmt.Fprintf(stdout, "  - %s\n", leak)
+			}
+		}
+		return 0
+	}
+
+	prof, err := fingerprint.Generate()
+	if err != nil {
+		fmt.Fprintf(stderr, "generate fingerprint failed: %v\n", err)
+		return 1
+	}
+
+	if *qemuArgs {
+		fmt.Fprintln(stdout, strings.Join(fingerprint.QEMUArgs(prof), " "))
+		return 0
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(prof)
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "Hostname       : %s\n", prof.Hostname)
+	fmt.Fprintf(stdout, "Fresh Username : %s\n", prof.Username)
+	fmt.Fprintf(stdout, "Machine ID     : %s\n", prof.MachineID)
+	fmt.Fprintf(stdout, "SMBIOS UUID    : %s\n", prof.UUID)
+	fmt.Fprintf(stdout, "NIC MAC        : %s (%s)\n", prof.MACAddress, prof.MACVendor)
+	fmt.Fprintf(stdout, "Motherboard    : %s %s (Serial: %s)\n",
+		prof.SMBIOS.Baseboard.Manufacturer, prof.SMBIOS.Baseboard.Product, prof.SMBIOS.Baseboard.Serial)
+	fmt.Fprintf(stdout, "Audio/Display  : %s\n", prof.AudioDisplay.Summary)
+	return 0
+}
+
+func runResetIdentity(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("reset-identity", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	hostname := fs.String("hostname", "", "explicit new hostname (default: realistic consumer hostname)")
+	machineID := fs.String("machine-id", "", "explicit 32-char hex machine-id (default: random)")
+	username := fs.String("user", "", "target Linux username whose optional caches may be cleaned")
+	cleanClaude := fs.Bool("clean-claude", false, "clean Claude Code local auth/session files (~/.claude, ~/.claude.json)")
+	cleanBrowser := fs.Bool("clean-browser", false, "clean Chromium/Chrome/Firefox browser profile data")
+	cleanCaches := fs.Bool("clean-caches", false, "clean user ~/.cache and npm cache")
+	dryRun := fs.Bool("dry-run", false, "preview changes without modifying files")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	res, err := fingerprint.ResetIdentity(fingerprint.ResetOptions{
+		Hostname:     *hostname,
+		MachineID:    *machineID,
+		Username:     *username,
+		CleanClaude:  *cleanClaude,
+		CleanBrowser: *cleanBrowser,
+		CleanCaches:  *cleanCaches,
+		DryRun:       *dryRun,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "reset-identity failed: %v\n", err)
+		return 1
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(res)
+		return 0
+	}
+
+	if res.DryRun {
+		fmt.Fprintln(stdout, "[DRY-RUN] Identity Reset Preview (no files modified)")
+	} else {
+		fmt.Fprintln(stdout, "Identity Reset Completed")
+	}
+	fmt.Fprintf(stdout, "  Hostname       : %s -> %s\n", res.OldHostname, res.NewHostname)
+	fmt.Fprintf(stdout, "  Machine ID     : %s -> %s\n", res.OldMachineID, res.NewMachineID)
+	fmt.Fprintf(stdout, "  SSH Host Keys  : regenerated=%v (authorized_keys preserved)\n", res.SSHHostKeysReset)
+	if len(res.CleanedPaths) > 0 {
+		fmt.Fprintf(stdout, "  Cleaned App Data: %s\n", strings.Join(res.CleanedPaths, ", "))
+	} else {
+		fmt.Fprintln(stdout, "  Cleaned App Data: none")
+	}
+	fmt.Fprintf(stdout, "  Preserved Safe : %s\n", strings.Join(res.PreservedPaths, ", "))
+	for _, w := range res.Warnings {
+		fmt.Fprintf(stdout, "  Notice         : %s\n", w)
+	}
 	return 0
 }
